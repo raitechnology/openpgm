@@ -785,6 +785,16 @@ pgm_time_t
 pgm_rdtsc (void)
 {
 #	ifndef _MSC_VER
+#	if defined( __aarch64__ )
+
+/* ARM has no "rdtsc" instruction; the Generic Timer's virtual counter
+ * (CNTVCT_EL0) fills the same role. Its tick rate (CNTFRQ_EL0) is whatever
+ * the platform wired up, not CPU clock speed. */
+	uint64_t val;
+	__asm__ __volatile__ ("mrs %0, cntvct_el0" : "=r" (val));
+	return (pgm_time_t) val;
+
+#	elif defined( __x86_64__ ) || defined( __i386__ )
 
 	uint32_t lo, hi;
 
@@ -792,6 +802,9 @@ pgm_rdtsc (void)
 	__asm volatile ("rdtsc" : "=a" (lo), "=d" (hi));
 	return (pgm_time_t)hi << 32 | lo;
 
+#	else
+#	error "pgm_rdtsc: no fast counter path for this architecture (extend time.c or drop -DHAVE_RDTSC for it)"
+#	endif
 #	else
 
 	return (pgm_time_t)__rdtsc ();
@@ -813,8 +826,7 @@ pgm_tsc_init (
 	)
 {
 #		ifdef HAVE_PROC_CPUINFO
-/* Test for constant TSC from kernel
- */
+#		if defined( __i386__ ) || defined( __x86_64__ )
 	FILE	*fp = fopen ("/proc/cpuinfo", "r");
 	char	buffer[1024], *flags = NULL;
 	int	tmp_tsc_mhz = 0;
@@ -849,6 +861,7 @@ pgm_tsc_init (
 	if ((tmp_tsc_mhz != 0) && ret)
 		return TRUE;
 
+#		endif /* __i386__ || __x86_64__ */
 #		endif /* HAVE_PROC_CPUINFO */
 
 	pgm_time_t		start, stop, elapsed;

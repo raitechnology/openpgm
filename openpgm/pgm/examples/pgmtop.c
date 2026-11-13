@@ -24,7 +24,9 @@
 #include <ncurses.h>
 #include <netdb.h>
 #include <panel.h>
+#include <poll.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,16 +36,31 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <arpa/inet.h>
+#include <grp.h>
+#ifdef HAVE_BACKTRACE
+#	include <execinfo.h>
+#endif
 
-#include <glib.h>
-#include <pgm/pgm.h>
+#include <pgm_st/pgm.h>
 
 /* PGM internals */
-#include <pgm/packet.h>
+#include <pgm_st/packet.h>
+#include <impl/framework.h>
+#include <impl/packet_parse.h>
 
-/* example dependencies */
-#include <pgm/backtrace.h>
-#include <pgm/log.h>
+/* example dependencies.  This file used to also pull in <pgm/log.h> and
+ * <pgm/backtrace.h> for log_init()/on_sigsegv(), but those are
+ * implemented in openpgm/pgm/log.c and backtrace.c, which are only ever
+ * compiled into the GLib-dependent "libpgmex" support archive (see
+ * openpgm/pgm/SConscript.libpgmex).  Dropping GLib from this example
+ * means not linking that archive either, so logging and the crash
+ * handler are reimplemented locally below without any GLib dependency.
+ * pgm_signal_install() (declared in <pgm/signal.h>) has the same problem
+ * one level further: its implementation in signal.c dispatches through a
+ * GIOChannel on the default GLib main context, so it cannot fire at all
+ * once there is no GLib main loop running -- SIGINT/SIGTERM are
+ * installed directly with sigaction()/signal() further down instead. */
+#include "pgm_compat.h"
 
 
 struct ncurses_window;
@@ -60,12 +77,12 @@ struct ncurses_window {
 };
 
 struct pgm_stat {
-	gulong		count, snap_count;
-	gulong		bytes, snap_bytes;
-	gulong		tsdu;
+	unsigned long	count, snap_count;
+	unsigned long	bytes, snap_bytes;
+	unsigned long	tsdu;
 
-	gulong		duplicate;
-	gulong		invalid;
+	unsigned long	duplicate;
+	unsigned long	invalid;
 
 	struct timeval	last;
 	struct timeval	last_valid;
@@ -74,7 +91,7 @@ struct pgm_stat {
 
 struct pgm_netstat {
 	struct in_addr	addr;
-	gulong		corrupt;
+	unsigned long	corrupt;
 };
 
 struct pgm_hoststat {
@@ -83,19 +100,19 @@ struct pgm_hoststat {
 	struct in_addr	last_addr;
 	struct in_addr	nla;
 
-	gulong		txw_secs;
-	gulong		txw_trail;
-	gulong		txw_lead;
-	gulong		txw_sqns;
+	unsigned long	txw_secs;
+	unsigned long	txw_trail;
+	unsigned long	txw_lead;
+	unsigned long	txw_sqns;
 
-	gulong		rxw_trail;
-	gulong		rxw_lead;
+	unsigned long	rxw_trail;
+	unsigned long	rxw_lead;
 
-	gulong		rxw_trail_init;
-	gboolean	window_defined;
-	gboolean	rxw_constrained;
+	unsigned long	rxw_trail_init;
+	int		window_defined;
+	int		rxw_constrained;
 
-	gulong		spm_sqn;
+	unsigned long	spm_sqn;
 
 	struct pgm_stat	spm,
 			poll,
@@ -119,33 +136,56 @@ static int g_port = 7500;
 static const char* g_network = "239.192.0.1";
 static struct in_addr g_filter = { 0 };
 
-static GIOChannel* g_io_channel = NULL;
-static GIOChannel* g_stdin_channel = NULL;
+static int g_raw_sock = -1;
+static int g_stdin_fd = -1;
 
-static GMainLoop* g_loop = NULL;
+static volatile sig_atomic_t g_quit = 0;
+static int g_quit_pipe[2] = { -1, -1 };
 
-static guint g_status_height = 6;
-static guint g_info_width = 10;
+static unsigned g_status_height = 6;
+static unsigned g_info_width = 10;
 static time_t start_time;
 
+/* fixed-capacity replacements for the original GList* g_window_list
+ * (always holds exactly the 3 windows created by init_ncurses(), well
+ * under this cap) and GList* g_status_list (a small scrolling status
+ * log, trimmed down to g_status_height entries every paint, same as
+ * the original). */
+#define MAX_WINDOWS	8
+static struct ncurses_window* g_windows[MAX_WINDOWS];
+static int g_window_count = 0;
+
+#define STATUS_CAPACITY	64
+static char* g_status_msgs[STATUS_CAPACITY];
+static size_t g_status_count = 0;
+
 static struct ncurses_window *g_peer, *g_info, *g_status, *g_active;
-static GList* g_window_list = NULL;
-static guint g_paint_interval = ( 1 * 1000 ) / 15;
-static guint g_snap_interval = 10 * 1000;
+static unsigned g_paint_interval = ( 1 * 1000 ) / 15;
+static unsigned g_snap_interval = 10 * 1000;
 static struct timeval g_last_snap, g_now;
 
-static GList* g_status_list = NULL;
+static uint32_t g_packets = 0;
 
-static guint32 g_packets = 0;
-static GHashTable *g_hosts = NULL;
-static GHashTable *g_nets = NULL;
+/* fixed-capacity replacements for the original GHashTable* g_hosts
+ * (keyed by TSI) and GHashTable* g_nets (keyed by source IP of corrupt
+ * packets).  Neither the original nor this version ever removes an
+ * entry, only appends, so a flat array with a linear scan for
+ * lookup/insert matches the original's add/iterate/lookup-by-key
+ * behaviour exactly without needing a real hash table. */
+#define MAX_HOSTS	256
+static struct pgm_hoststat g_hosts[MAX_HOSTS];
+static size_t g_hosts_count = 0;
+
+#define MAX_NETS	256
+static struct pgm_netstat g_nets[MAX_NETS];
+static size_t g_nets_count = 0;
 
 static void init_ncurses (void);
 static void paint_ncurses (void);
 static void resize_ncurses (int, int);
 
 static void paint_peer (struct ncurses_window*);
-static gboolean tsi_row (gpointer, gpointer, gpointer);
+static void tsi_row (struct pgm_hoststat*, int*);
 
 static void paint_info (struct ncurses_window*);
 static void paint_status (struct ncurses_window*);
@@ -153,78 +193,175 @@ static void resize_peer (struct ncurses_window*, int, int);
 static void resize_info (struct ncurses_window*, int, int);
 static void resize_status (struct ncurses_window*, int, int);
 
-static void write_status (const gchar*, ...) G_GNUC_PRINTF (1, 2);
-static void write_statusv (const gchar*, va_list);
+static void write_status (const char*, ...) PGM_GNUC_PRINTF (1, 2);
+static void write_statusv (const char*, va_list);
 
-static void on_signal (int, gpointer);
+static void request_quit (void);
+static void on_signal (int);
 static void on_winch (int);
-static gboolean on_startup (gpointer);
-static gboolean on_snap (gpointer);
-static gboolean on_paint (gpointer);
+static int on_startup (void);
+static void on_snap (void);
+static void on_paint (void);
 
-static gboolean on_io_data (GIOChannel*, GIOCondition, gpointer);
-static gboolean on_io_error (GIOChannel*, GIOCondition, gpointer);
+static void on_io_data (void);
+static void on_io_error (void);
 
-static gboolean on_stdin_data (GIOChannel*, GIOCondition, gpointer);
+static void on_stdin_data (void);
+
+static struct pgm_hoststat* host_lookup (const pgm_tsi_t*);
+static struct pgm_hoststat* host_insert (const pgm_tsi_t*);
+static struct pgm_netstat* net_lookup (const struct in_addr*);
+static struct pgm_netstat* net_insert (const struct in_addr*);
+
+
+static int64_t
+monotonic_ms (void)
+{
+	struct timespec ts;
+	clock_gettime (CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Dump a best-effort backtrace to stderr and abort.  Replaces
+ * on_sigsegv() from openpgm/pgm/backtrace.c, see comment at the top of
+ * this file. */
+static PGM_GNUC_NORETURN void
+on_sigsegv (
+	PGM_GNUC_UNUSED int signum
+	)
+{
+#ifdef HAVE_BACKTRACE
+	void* array[64];
+	const int size = backtrace (array, PGM_N_ELEMENTS (array));
+	fprintf (stderr, "\n======= Backtrace: =========\n");
+	backtrace_symbols_fd (array, size, STDERR_FILENO);
+	fflush (stderr);
+#endif
+	abort ();
+}
 
 int
 main (
-	G_GNUC_UNUSED int	argc,
-	G_GNUC_UNUSED char     *argv[]
+	PGM_GNUC_UNUSED int	argc,
+	PGM_GNUC_UNUSED char     *argv[]
 	)
 {
-	GError* err = NULL;
 	pgm_error_t* pgm_err = NULL;
 
 	setlocale (LC_ALL, "");
 
-	log_init ();
-	g_message ("pgmtop");
+	pgm_ex_message ("pgmtop");
 
 	if (!pgm_init (&pgm_err)) {
-		g_error ("Unable to start PGM engine: %s", pgm_err->message);
+		pgm_ex_error ("Unable to start PGM engine: %s", pgm_err->message);
 		pgm_error_free (pgm_err);
 		return EXIT_FAILURE;
 	}
 
-	g_loop = g_main_loop_new (NULL, FALSE);
-
 /* setup signal handlers */
 	signal (SIGSEGV, on_sigsegv);
 	signal (SIGHUP,  SIG_IGN);
-	pgm_signal_install (SIGINT,  on_signal, g_loop);
-	pgm_signal_install (SIGTERM, on_signal, g_loop);
+	if (0 != pipe (g_quit_pipe)) {
+		perror ("pgmtop: pipe() failed");
+		pgm_shutdown ();
+		return EXIT_FAILURE;
+	}
+	signal (SIGINT,  on_signal);
+	signal (SIGTERM, on_signal);
 
-/* delayed startup */
-	g_message ("scheduling startup.n");
-	g_timeout_add(0, (GSourceFunc)on_startup, g_loop);
+/* delayed startup: the original scheduled this via g_timeout_add(0, ...)
+ * to run once the loop started; here it simply runs immediately before
+ * the loop since there is nothing else to dispatch first. */
+	pgm_ex_message ("scheduling startup.");
+	const int started = on_startup ();
 
 /* dispatch loop */
-	g_message ("entering main event loop ...");
-	g_main_loop_run (g_loop);
+	if (started) {
+		pgm_ex_message ("entering main event loop ...");
 
-	endwin();
-	g_message ("event loop terminated, cleaning up.");
+		int64_t next_snap  = monotonic_ms () + g_snap_interval;
+		int64_t next_paint = monotonic_ms () + g_paint_interval;
+
+		while (!g_quit) {
+			struct pollfd fds[3];
+			int nfds = 0;
+			const int quit_idx = nfds++;
+			fds[quit_idx].fd = g_quit_pipe[0]; fds[quit_idx].events = POLLIN; fds[quit_idx].revents = 0;
+
+			int sock_idx = -1;
+			if (g_raw_sock >= 0) {
+				sock_idx = nfds++;
+				fds[sock_idx].fd = g_raw_sock;
+				fds[sock_idx].events = POLLIN | POLLPRI;
+				fds[sock_idx].revents = 0;
+			}
+
+			int stdin_idx = -1;
+			if (g_stdin_fd >= 0) {
+				stdin_idx = nfds++;
+				fds[stdin_idx].fd = g_stdin_fd;
+				fds[stdin_idx].events = POLLIN | POLLPRI;
+				fds[stdin_idx].revents = 0;
+			}
+
+			int64_t next_deadline = next_snap < next_paint ? next_snap : next_paint;
+			int64_t timeout = next_deadline - monotonic_ms ();
+			if (timeout < 0) timeout = 0;
+
+			const int ready = poll (fds, (nfds_t)nfds, (int)timeout);
+			if (ready < 0) {
+				if (EINTR == errno) continue;
+				perror ("pgmtop: poll() failed");
+				break;
+			}
+
+			const int64_t now = monotonic_ms ();
+			if (now >= next_snap) {
+				on_snap ();
+				next_snap += g_snap_interval;
+			}
+			if (now >= next_paint) {
+				on_paint ();
+				next_paint += g_paint_interval;
+			}
+
+			if (fds[quit_idx].revents & POLLIN)
+				break;		/* quit requested */
+
+			if (sock_idx >= 0) {
+				if (fds[sock_idx].revents & (POLLERR | POLLHUP | POLLNVAL))
+					on_io_error ();
+				else if (fds[sock_idx].revents & (POLLIN | POLLPRI))
+					on_io_data ();
+			}
+
+			if (stdin_idx >= 0 && (fds[stdin_idx].revents & (POLLIN | POLLPRI)))
+				on_stdin_data ();
+		}
+
+		endwin();
+		pgm_ex_message ("event loop terminated, cleaning up.");
+	}
 
 /* cleanup */
-	g_main_loop_unref (g_loop);
-	g_loop = NULL;
-	if (g_io_channel) {
-		g_message ("closing socket.");
-		g_io_channel_shutdown (g_io_channel, FALSE, &err);
-		g_io_channel = NULL;
+	if (g_raw_sock >= 0) {
+		pgm_ex_message ("closing socket.");
+		close (g_raw_sock);
+		g_raw_sock = -1;
 	}
 
-	if (g_stdin_channel) {
-		g_message ("unbinding stdin.");
-		g_io_channel_unref (g_stdin_channel);
-		g_stdin_channel = NULL;
+	if (g_stdin_fd >= 0) {
+		pgm_ex_message ("unbinding stdin.");
+		g_stdin_fd = -1;
 	}
 
-	g_message ("PGM engine shutdown.");
+	if (g_quit_pipe[0] >= 0) close (g_quit_pipe[0]);
+	if (g_quit_pipe[1] >= 0) close (g_quit_pipe[1]);
+
+	pgm_ex_message ("PGM engine shutdown.");
 	pgm_shutdown ();
-	g_message ("finished.");
-	return EXIT_SUCCESS;
+	pgm_ex_message ("finished.");
+	return started ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 static struct ncurses_window*
@@ -234,7 +371,7 @@ create_window (
 	resize_func	resize
 	)
 {
-	struct ncurses_window* nw = g_malloc0 (sizeof(struct ncurses_window));
+	struct ncurses_window* nw = calloc (1, sizeof(struct ncurses_window));
 	nw->window = newwin (0, 0, 0, 0);
 	nw->panel = new_panel (nw->window);
 	nw->title = name;
@@ -242,7 +379,8 @@ create_window (
 	nw->paint = paint;
 	nw->resize = resize;
 
-	g_window_list = g_list_append (g_window_list, nw);
+	if (g_window_count < MAX_WINDOWS)
+		g_windows[g_window_count++] = nw;
 	return nw;
 }
 
@@ -288,14 +426,9 @@ resize_ncurses (
 	int		vsize
 	)
 {
-	GList* nw_list = g_window_list;
-	while (nw_list)
-	{
-		struct ncurses_window* nw = (struct ncurses_window*)nw_list->data;
-
+	for (int i = 0; i < g_window_count; i++) {
+		struct ncurses_window* nw = g_windows[i];
 		nw->resize (nw, hsize, vsize);
-
-		nw_list = nw_list->next;
 	}
 }
 
@@ -310,18 +443,14 @@ paint_ncurses (void)
 		resize_ncurses(hsize, vsize);
 	}
 
-	GList* nw_list = g_window_list;
-	while (nw_list)
-	{
-		struct ncurses_window* nw = (struct ncurses_window*)nw_list->data;
+	for (int i = 0; i < g_window_count; i++) {
+		struct ncurses_window* nw = g_windows[i];
 		werase (nw->window);
 
 		box (nw->window, ACS_VLINE, ACS_HLINE);
 		mvwaddstr (nw->window, 0, 2, nw->title);
 
 		nw->paint (nw);
-
-		nw_list = nw_list->next;
 	}
 
 /* have cursor stay at top left of active window */
@@ -353,11 +482,12 @@ paint_peer (
 	mvwaddstr (nw->window, 1, 73, "Inv");
 	mvwaddstr (nw->window, 1, 78, "Dupe");
 
-	if (g_hosts)
+	if (g_hosts_count)
 	{
 		int row = 2;
 		gettimeofday(&g_now, NULL);
-		g_hash_table_foreach (g_hosts, (GHFunc)tsi_row, &row);
+		for (size_t i = 0; i < g_hosts_count; i++)
+			tsi_row (&g_hosts[i], &row);
 	}
 }
 
@@ -384,16 +514,12 @@ print_si (
 	return prefix;
 }
 
-static gboolean
+static void
 tsi_row (
-	G_GNUC_UNUSED gpointer		key,
-	gpointer		value,
-	gpointer		user_data
+	struct pgm_hoststat*	hoststat,
+	int*			row
 	)
 {
-	struct pgm_hoststat* hoststat = value;
-	int* row = user_data;
-
 	float secs = (g_now.tv_sec - g_last_snap.tv_sec) +
 			( (g_now.tv_usec - g_last_snap.tv_usec) / 1000.0 / 1000.0 );
 
@@ -405,13 +531,13 @@ tsi_row (
 	char buffer[100];
 	float v = hoststat->general.count;
 	char* prefix = print_si (&v);
-	snprintf (buffer, sizeof(buffer), "%lu%s", (gulong)v, prefix);
+	snprintf (buffer, sizeof(buffer), "%lu%s", (unsigned long)v, prefix);
 	mvwaddstr (g_peer->window, *row, 32, buffer);
 
 /* Bytes */
 	v = hoststat->general.bytes;
 	prefix = print_si (&v);
-	snprintf (buffer, sizeof(buffer), "%lu%s", (gulong)v, prefix);
+	snprintf (buffer, sizeof(buffer), "%lu%s", (unsigned long)v, prefix);
 	mvwaddstr (g_peer->window, *row, 40, buffer);
 
 /* Packet/s */
@@ -439,8 +565,6 @@ tsi_row (
 	mvwaddstr (g_peer->window, *row, 78, buffer);
 
 	*row = *row + 1;
-			
-	return FALSE;
 }
 
 static void
@@ -465,11 +589,11 @@ paint_info (
 	char buffer[20];
 
 	mvwaddstr (nw->window, 1, 2, "Peers");
-	snprintf (buffer, sizeof(buffer), "%d", g_hosts ? g_hash_table_size (g_hosts) : 0);
+	snprintf (buffer, sizeof(buffer), "%u", (unsigned)g_hosts_count);
 	mvwaddstr (nw->window, 2, 2, buffer);
 
 	mvwaddstr (nw->window, 3, 2, "Packets");
-	snprintf (buffer, sizeof(buffer), "%d", g_packets);
+	snprintf (buffer, sizeof(buffer), "%u", g_packets);
 	mvwaddstr (nw->window, 4, 2, buffer);
 
 	mvwaddstr (nw->window, LINES - g_status_height - 2, 2, "Elapsed");
@@ -496,23 +620,21 @@ resize_info (
 
 static void
 paint_status (
-	G_GNUC_UNUSED struct ncurses_window*	nw
+	PGM_GNUC_UNUSED struct ncurses_window*	nw
 	)
 {
-	if (!g_status_list) return;
+	if (!g_status_count) return;
 
-	guint len = g_list_length (g_status_list);
-	while (len > g_status_height) {
-		g_free (g_status_list->data);
-		g_status_list = g_list_delete_link (g_status_list, g_status_list);
-		len--;
+/* trim down to the last g_status_height lines, same as the original
+ * trimmed its GList down in-place here. */
+	while (g_status_count > g_status_height) {
+		free (g_status_msgs[0]);
+		memmove (&g_status_msgs[0], &g_status_msgs[1], (g_status_count - 1) * sizeof(char*));
+		g_status_count--;
 	}
-	guint y = 1;
-	GList* list = g_status_list;
-	while (list) {
-		mvwaddstr (g_status->window, y++, 3, (char*)list->data);
-		list = list->next;
-	}
+
+	for (size_t i = 0; i < g_status_count; i++)
+		mvwaddstr (g_status->window, (int)i + 1, 3, g_status_msgs[i]);
 }
 
 static void
@@ -529,7 +651,7 @@ resize_status (
 
 static void
 write_status (
-	const gchar*		format,
+	const char*		format,
 	...
 	)
 {
@@ -542,26 +664,50 @@ write_status (
 
 static void
 write_statusv (
-	const gchar*		format,
+	const char*		format,
 	va_list			args1
 	)
 {
 	char buffer[1024];
 	vsnprintf (buffer, sizeof(buffer), format, args1);
 
-	g_status_list = g_list_append (g_status_list, g_memdup (buffer, strlen(buffer)+1));
+/* same capacity-bounded append as the original's g_list_append(); if the
+ * (generous, well above g_status_height) capacity is ever exhausted,
+ * drop the oldest entry immediately instead of growing unbounded. */
+	if (g_status_count == STATUS_CAPACITY) {
+		free (g_status_msgs[0]);
+		memmove (&g_status_msgs[0], &g_status_msgs[1], (STATUS_CAPACITY - 1) * sizeof(char*));
+		g_status_count--;
+	}
+	g_status_msgs[g_status_count++] = strdup (buffer);
+}
+
+/* Request shutdown from either a signal handler or the raw-socket error
+ * path.  Only async-signal-safe calls (sig_atomic_t store, write()) are
+ * used so this may be invoked directly from signal context -- this
+ * preserves the original self-pipe/quit-pipe pattern so the poll() call
+ * blocked on g_quit_pipe[0] wakes up immediately instead of relying on
+ * an unsafe flag-only check. */
+static void
+request_quit (void)
+{
+	g_quit = 1;
+	const char one = '1';
+	ssize_t ignored = write (g_quit_pipe[1], &one, sizeof (one));
+	(void)ignored;
 }
 
 static
 void
 on_signal (
-	int			signum,
-	gpointer		user_data
+	int			signum
 	)
 {
-	GMainLoop* loop = (GMainLoop*)user_data;
-	puts ("on_signal");
-	g_main_loop_quit (loop);
+	static const char msg[] = "on_signal\n";
+	ssize_t ignored = write (STDOUT_FILENO, msg, sizeof (msg) - 1);
+	(void)ignored;
+	(void)signum;
+	request_quit ();
 }
 
 /* terminal resize signal
@@ -569,18 +715,15 @@ on_signal (
 
 static void
 on_winch (
-	G_GNUC_UNUSED int	signum
+	PGM_GNUC_UNUSED int	signum
 	)
 {
 	paint_ncurses ();
 }
 
-static gboolean
-on_startup (
-	gpointer		user_data
-	)
+static int
+on_startup (void)
 {
-	GMainLoop* loop = (GMainLoop*)user_data;
 	int e;
 
 	puts ("startup.");
@@ -594,7 +737,7 @@ on_startup (
 	e = getprotobyname_r ("pgm", &protobuf, b, sizeof(b), &proto);
 	if (e != -1 && proto != NULL) {
 		if (proto->p_proto != ipproto_pgm) {
-			print f("Setting PGM protocol number to %i from /etc/protocols.\n", proto->p_proto);
+			printf("Setting PGM protocol number to %i from /etc/protocols.\n", proto->p_proto);
 			ipproto_pgm = proto->p_proto;
 		}
 	}
@@ -618,7 +761,6 @@ on_startup (
 		if (_e == EPERM && 0 != getuid()) {
 			puts ("PGM protocol requires this program to run as superuser.");
 		}
-		g_main_loop_quit (loop);
 		return FALSE;
 	}
 
@@ -635,7 +777,6 @@ on_startup (
 	if (e < 0) {
 		printw ("on_startup() failed\n");
 		close (sock);
-		g_main_loop_quit (loop);
 		return FALSE;
 	}
 
@@ -661,7 +802,6 @@ on_startup (
 	if (e < 0) {
 		printw ("on_startup() failed\n");
 		close (sock);
-		g_main_loop_quit (loop);
 		return FALSE;
 	}
 
@@ -676,7 +816,6 @@ on_startup (
 	if (e < 0) {
 		printw ("on_startup() failed\n");
 		close (sock);
-		g_main_loop_quit (loop);
 		return FALSE;
 	}
 
@@ -684,118 +823,143 @@ on_startup (
 /* multicast ttl */
 
 /* add socket to event manager */
-	g_io_channel = g_io_channel_unix_new (sock);
-	printf ("socket opened with encoding %s.\n", g_io_channel_get_encoding(g_io_channel));
-
-	/* guint event = */ g_io_add_watch (g_io_channel, G_IO_IN | G_IO_PRI, on_io_data, NULL);
-	/* guint event = */ g_io_add_watch (g_io_channel, G_IO_ERR | G_IO_HUP | G_IO_NVAL, on_io_error, NULL);
+	g_raw_sock = sock;
+	printf ("socket opened.\n");
 
 /* add stdin to event manager */
-	g_stdin_channel = g_io_channel_unix_new (fileno(stdin));
-	printf ("binding stdin with encoding %s.\n", g_io_channel_get_encoding(g_stdin_channel));
+	g_stdin_fd = fileno (stdin);
+	printf ("binding stdin.\n");
 
-	g_io_add_watch (g_stdin_channel, G_IO_IN | G_IO_PRI, on_stdin_data, NULL);
-
-/* periodic timer to snapshot statistics */
-	g_timeout_add (g_snap_interval, (GSourceFunc)on_snap, NULL);
-
-/* period timer to update screen */
-	g_timeout_add (g_paint_interval, (GSourceFunc)on_paint, NULL);
+/* periodic timer to snapshot statistics, and periodic timer to update
+ * the screen, are both handled directly in the poll() loop in main(),
+ * see "next_snap"/"next_paint" there -- these used to be
+ * g_timeout_add(g_snap_interval, on_snap) and
+ * g_timeout_add(g_paint_interval, on_paint). */
 
 	puts ("READY");
 
 	init_ncurses();
-	return FALSE;
-}
-
-static gboolean
-on_paint (
-	G_GNUC_UNUSED gpointer data
-	)
-{
-	paint_ncurses();
-
 	return TRUE;
 }
 
-static guint
-tsi_hash (
-        gconstpointer v
-        )
+static void
+on_paint (void)
 {
-	return g_str_hash(pgm_tsi_print(v));
+	paint_ncurses();
 }
 
-static gint
-tsi_equal (
-        gconstpointer   v,
-        gconstpointer   v2
-        )
-{
-	return memcmp (v, v2, (6 * sizeof(guint8)) + sizeof(guint16)) == 0;
-}
-
-static gboolean
-on_io_data (
-	GIOChannel* source,
-	G_GNUC_UNUSED GIOCondition condition,
-	G_GNUC_UNUSED gpointer user_data
+static struct pgm_hoststat*
+host_lookup (
+	const pgm_tsi_t*	tsi
 	)
+{
+	for (size_t i = 0; i < g_hosts_count; i++)
+		if (pgm_tsi_equal (&g_hosts[i].tsi, tsi))
+			return &g_hosts[i];
+	return NULL;
+}
+
+static struct pgm_hoststat*
+host_insert (
+	const pgm_tsi_t*	tsi
+	)
+{
+	if (g_hosts_count >= MAX_HOSTS) {
+		static int warned = 0;
+		if (!warned) {
+			pgm_ex_warning ("peer table full (%u entries), dropping new peers", (unsigned)MAX_HOSTS);
+			warned = 1;
+		}
+		return NULL;
+	}
+	struct pgm_hoststat* hoststat = &g_hosts[g_hosts_count++];
+	memset (hoststat, 0, sizeof(*hoststat));
+	memcpy (&hoststat->tsi, tsi, sizeof(pgm_tsi_t));
+	return hoststat;
+}
+
+static struct pgm_netstat*
+net_lookup (
+	const struct in_addr*	addr
+	)
+{
+	for (size_t i = 0; i < g_nets_count; i++)
+		if (g_nets[i].addr.s_addr == addr->s_addr)
+			return &g_nets[i];
+	return NULL;
+}
+
+static struct pgm_netstat*
+net_insert (
+	const struct in_addr*	addr
+	)
+{
+	if (g_nets_count >= MAX_NETS) {
+		static int warned = 0;
+		if (!warned) {
+			pgm_ex_warning ("corrupt-source table full (%u entries), dropping new entries", (unsigned)MAX_NETS);
+			warned = 1;
+		}
+		return NULL;
+	}
+	struct pgm_netstat* netstat = &g_nets[g_nets_count++];
+	memset (netstat, 0, sizeof(*netstat));
+	netstat->addr = *addr;
+	return netstat;
+}
+
+static void
+on_io_data (void)
 {
 	struct timeval now;
 	struct pgm_sk_buff_t* skb = pgm_alloc_skb (4096);
 	struct sockaddr_storage src, dst;
 	struct sockaddr_in* sin = (struct sockaddr_in*)&src;
 	socklen_t src_addr_len = sizeof(src);
-	int fd = g_io_channel_unix_get_fd(source);
 
-	skb->len = recvfrom(fd, skb->head, 4096, MSG_DONTWAIT, (struct sockaddr*)&src, &src_addr_len);
+	skb->len = recvfrom(g_raw_sock, skb->head, 4096, MSG_DONTWAIT, (struct sockaddr*)&src, &src_addr_len);
 
 	gettimeofday (&now, NULL);
 	g_packets++;
 
-	GError* err = NULL;
-	gboolean is_valid = pgm_parse_raw (skb, (struct sockaddr*)&dst, &err);
-	if (!is_valid && err && PGM_PACKET_ERROR_CKSUM == err->code)
+	pgm_error_t* err = NULL;
+	bool is_valid = pgm_parse_raw (skb, (struct sockaddr*)&dst, &err);
+	if (!is_valid && err && PGM_ERROR_CKSUM == err->code)
 	{
 /* corrupt packet */
-		if (!g_nets) {
-			g_nets = g_hash_table_new (g_int_hash, g_int_equal);
-		}
-
-		struct pgm_netstat* netstat = g_hash_table_lookup (g_nets, &sin->sin_addr);
+		struct pgm_netstat* netstat = net_lookup (&sin->sin_addr);
 		if (netstat == NULL) {
 			write_status ("new host publishing corrupt data, local nla %s", inet_ntoa(sin->sin_addr));
-			netstat = g_malloc0(sizeof(struct pgm_netstat));
-			netstat->addr = sin->sin_addr;
-			g_hash_table_insert (g_nets, (gpointer)&netstat->addr, (gpointer)netstat);
+			netstat = net_insert (&sin->sin_addr);
 		}
 
-		netstat->corrupt++;
+		if (netstat)
+			netstat->corrupt++;
 		pgm_free_skb (skb);
-		return TRUE;
+		if (err) pgm_error_free (err);
+		return;
 	}
 	else if (!is_valid)
 	{
 /* general error */
+		if (err) pgm_error_free (err);
 		pgm_free_skb (skb);
-		return TRUE;
+		return;
 	}
 
 /* search for existing session */
-	if (!g_hosts) {
-		g_hosts = g_hash_table_new (tsi_hash, tsi_equal);
-	}
-
-	struct pgm_hoststat* hoststat = g_hash_table_lookup (g_hosts, &skb->tsi);
+	struct pgm_hoststat* hoststat = host_lookup (&skb->tsi);
 	if (hoststat == NULL) {
 		write_status ("new tsi %s with local nla %s", pgm_tsi_print (&skb->tsi), inet_ntoa(sin->sin_addr));
 
-		hoststat = g_malloc0(sizeof(struct pgm_hoststat));
-		memcpy (&hoststat->tsi, &skb->tsi, sizeof(pgm_tsi_t));
-		hoststat->session_start = now;
+		hoststat = host_insert (&skb->tsi);
+		if (hoststat)
+			hoststat->session_start = now;
+	}
 
-		g_hash_table_insert (g_hosts, (gpointer)&hoststat->tsi, (gpointer)hoststat);
+	if (!hoststat) {
+		pgm_free_skb (skb);
+		return;
 	}
 
 /* increment statistics */
@@ -804,7 +968,7 @@ on_io_data (
 	hoststat->general.bytes += skb->len;
 	hoststat->general.last = now;
 
-	skb->data	= (guint8*)skb->data + sizeof(struct pgm_header);
+	skb->data	= (uint8_t*)skb->data + sizeof(struct pgm_header);
 	skb->len       -= sizeof(struct pgm_header);
 
 /* repurpose is_valid for PGM subtype */
@@ -823,13 +987,13 @@ on_io_data (
 			const struct pgm_spm* spm = (struct pgm_spm*)skb->data;
 
 			hoststat->nla.s_addr = spm->spm_nla.s_addr;
-			if (pgm_uint32_lte (g_ntohl( spm->spm_sqn ), hoststat->spm_sqn)) {
+			if (pgm_uint32_lte (ntohl( spm->spm_sqn ), hoststat->spm_sqn)) {
 				hoststat->general.duplicate++;
 				break;
 			}
-			hoststat->spm_sqn = g_ntohl( spm->spm_sqn );
-			hoststat->txw_trail = g_ntohl( spm->spm_trail );
-			hoststat->txw_lead = g_ntohl( spm->spm_lead );
+			hoststat->spm_sqn = ntohl( spm->spm_sqn );
+			hoststat->txw_trail = ntohl( spm->spm_trail );
+			hoststat->txw_lead = ntohl( spm->spm_lead );
 			hoststat->rxw_trail = hoststat->txw_trail;
 			hoststat->window_defined = TRUE;
 		}
@@ -843,31 +1007,31 @@ on_io_data (
 		const struct pgm_data* data = (struct pgm_data*)skb->data;
 
 		if (!hoststat->window_defined) {
-			hoststat->rxw_lead = g_ntohl (data->data_sqn) - 1;
+			hoststat->rxw_lead = ntohl (data->data_sqn) - 1;
 			hoststat->rxw_trail = hoststat->rxw_trail_init = hoststat->rxw_lead + 1;
 			hoststat->rxw_constrained = TRUE;
 			hoststat->window_defined = TRUE;
 		} else {
-			if (! pgm_uint32_gte( g_ntohl (data->data_sqn) , hoststat->rxw_trail ) )
+			if (! pgm_uint32_gte( ntohl (data->data_sqn) , hoststat->rxw_trail ) )
 			{
 				hoststat->odata.invalid++;
 				hoststat->odata.last_invalid = now;
 				break;
 			}
-			hoststat->rxw_trail = g_ntohl (data->data_trail);
+			hoststat->rxw_trail = ntohl (data->data_trail);
 		}
 
 		if (hoststat->rxw_constrained && hoststat->txw_trail > hoststat->rxw_trail_init) {
 			hoststat->rxw_constrained = FALSE;
 		}
 
-		if ( pgm_uint32_lte ( g_ntohl (data->data_sqn), hoststat->rxw_lead ) ) {
+		if ( pgm_uint32_lte ( ntohl (data->data_sqn), hoststat->rxw_lead ) ) {
 			hoststat->general.duplicate++;
 			break;
 		} else {
-			hoststat->rxw_lead = g_ntohl (data->data_sqn);
+			hoststat->rxw_lead = ntohl (data->data_sqn);
 
-			hoststat->odata.tsdu += g_ntohs (skb->pgm_header->pgm_tsdu_length);
+			hoststat->odata.tsdu += ntohs (skb->pgm_header->pgm_tsdu_length);
 		}
 		break;
 
@@ -937,64 +1101,45 @@ on_io_data (
 	}
 
 	pgm_free_skb (skb);
-	return TRUE;
 }
 
-static gboolean
-on_io_error (
-	GIOChannel* source,
-	G_GNUC_UNUSED GIOCondition condition,
-	G_GNUC_UNUSED gpointer data
-	)
+static void
+on_io_error (void)
 {
 	puts ("on_error.");
 
-	GError *err;
-	g_io_channel_shutdown (source, FALSE, &err);
-
-/* remove event */
-	return FALSE;
+	close (g_raw_sock);
+	g_raw_sock = -1;
 }
 
-/* process input commands from stdin/fd 
+/* process input commands from stdin/fd
  */
 
-static gboolean
-on_stdin_data (
-	G_GNUC_UNUSED GIOChannel*	source,
-	G_GNUC_UNUSED GIOCondition	condition,
-	G_GNUC_UNUSED gpointer	data
-	)
+static void
+on_stdin_data (void)
 {
 	int ch = wgetch (g_active->window);
 	if (ch == ERR) {
-		goto out;
+		return;
 	}
 
 /* force redraw */
 	if (ch == 12) {
 		clearok (curscr, TRUE);
 		paint_ncurses ();
-		goto out;
+		return;
 	}
 
 	if (ch == 'q') {
-		g_main_loop_quit(g_loop);
+		request_quit ();
 	}
-
-out:
-	return TRUE;
 }
 
-static gboolean
+static void
 snap_stat (
-	G_GNUC_UNUSED gpointer	key,
-	gpointer	value,
-	G_GNUC_UNUSED gpointer	user_data
+	struct pgm_hoststat*	hoststat
 	)
 {
-	struct pgm_hoststat* hoststat = value;
-
 #define SNAP_STAT(name) \
 	{ \
 		hoststat->name.snap_count = hoststat->name.count; \
@@ -1012,21 +1157,16 @@ snap_stat (
 	SNAP_STAT(spmr);
 
 	SNAP_STAT(general);
-
-	return FALSE;
 }
 
-static gboolean
-on_snap (
-	gpointer	data
-	)
+static void
+on_snap (void)
 {
-	if (!g_hosts) return TRUE;
+	if (!g_hosts_count) return;
 
 	gettimeofday (&g_last_snap, NULL);
-	g_hash_table_foreach (g_hosts, (GHFunc)snap_stat, NULL);
-
-	return TRUE;
+	for (size_t i = 0; i < g_hosts_count; i++)
+		snap_stat (&g_hosts[i]);
 }
 
 /* eof */

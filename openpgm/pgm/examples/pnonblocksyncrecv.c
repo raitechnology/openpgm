@@ -19,6 +19,7 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
 
+#include <assert.h>
 #include <errno.h>
 #include <locale.h>
 #include <poll.h>
@@ -30,19 +31,19 @@
 #include <unistd.h>
 #include <sys/time.h>
 #include <sys/types.h>
-#include <glib.h>
-#ifdef G_OS_UNIX
+#include "pgm_compat.h"
+#if !defined(_WIN32)
 #	include <netdb.h>
 #	include <arpa/inet.h>
 #	include <netinet/in.h>
 #	include <sys/socket.h>
 #	include <getopt.h>
 #endif
-#include <pgm/pgm.h>
+#include <pgm_st/pgm.h>
 
 /* example dependencies */
-#include <pgm/backtrace.h>
-#include <pgm/log.h>
+#include <pgm_st/backtrace.h>
+#include <pgm_st/log.h>
 
 
 /* typedefs */
@@ -51,23 +52,23 @@
 
 static int		g_port = 0;
 static const char*	g_network = "";
-static gboolean		g_multicast_loop = FALSE;
+static int		g_multicast_loop = FALSE;
 static int		g_udp_encap_port = 0;
 
 static int		g_max_tpdu = 1500;
 static int		g_sqns = 100;
 
 static pgm_sock_t*	g_sock = NULL;
-static gboolean		g_quit;
+static int		g_quit;
 static int		g_quit_pipe[2];
 
 static void on_signal (int);
-static gboolean on_startup (void);
+static int on_startup (void);
 
-static int on_data (gconstpointer, size_t, struct pgm_sockaddr_t*);
+static int on_data (const void *, size_t, struct pgm_sockaddr_t*);
 
 
-G_GNUC_NORETURN static
+__attribute__((noreturn)) static
 void
 usage (
 	const char*	bin
@@ -93,10 +94,10 @@ main (
 	setlocale (LC_ALL, "");
 
 	log_init ();
-	g_message ("pnonblocksyncrecv");
+	pgm_ex_message ("pnonblocksyncrecv");
 
 	if (!pgm_init (&pgm_err)) {
-		g_error ("Unable to start PGM engine: %s", pgm_err->message);
+		pgm_ex_error ("Unable to start PGM engine: %s", pgm_err->message);
 		pgm_error_free (pgm_err);
 		return EXIT_FAILURE;
 	}
@@ -129,7 +130,7 @@ main (
 
 	g_quit = FALSE;
 	e = pipe (g_quit_pipe);
-	g_assert (0 == e);
+	assert (0 == e);
 
 /* setup signal handlers */
 	signal (SIGSEGV, on_sigsegv);
@@ -140,12 +141,12 @@ main (
 #endif
 
 	if (!on_startup()) {
-		g_error ("startup failed");
+		pgm_ex_error ("startup failed");
 		exit(1);
 	}
 
 /* dispatch loop */
-	g_message ("entering PGM message loop ... ");
+	pgm_ex_message ("entering PGM message loop ... ");
 	do {
 		struct timeval tv;
 		int timeout;
@@ -191,7 +192,7 @@ block:
 			break;
 		default:
 			if (pgm_err) {
-				g_warning ("%s", pgm_err->message);
+				pgm_ex_warning ("%s", pgm_err->message);
 				pgm_error_free (pgm_err);
 				pgm_err = NULL;
 			}
@@ -200,21 +201,21 @@ block:
 		}
 	} while (!g_quit);
 
-	g_message ("message loop terminated, cleaning up.");
+	pgm_ex_message ("message loop terminated, cleaning up.");
 
 /* cleanup */
 	close (g_quit_pipe[0]);
 	close (g_quit_pipe[1]);
 
 	if (g_sock) {
-		g_message ("closing PGM socket.");
+		pgm_ex_message ("closing PGM socket.");
 		pgm_close (g_sock, TRUE);
 		g_sock = NULL;
 	}
 
-	g_message ("PGM engine shutdown.");
+	pgm_ex_message ("PGM engine shutdown.");
 	pgm_shutdown ();
-	g_message ("finished.");
+	pgm_ex_message ("finished.");
 	return EXIT_SUCCESS;
 }
 
@@ -224,43 +225,43 @@ on_signal (
 	int		signum
 	)
 {
-	g_message ("on_signal (signum:%d)", signum);
+	pgm_ex_message ("on_signal (signum:%d)", signum);
 	g_quit = TRUE;
 	const char one = '1';
 	const size_t writelen = write (g_quit_pipe[1], &one, sizeof(one));
-	g_assert (sizeof(one) == writelen);
+	assert (sizeof(one) == writelen);
 }
 
 static
-gboolean
+int
 on_startup (void)
 {
 	struct pgm_addrinfo_t* res = NULL;
 	pgm_error_t* pgm_err = NULL;
 	sa_family_t sa_family = AF_UNSPEC;
 
-	g_message ("startup.");
+	pgm_ex_message ("startup.");
 
 /* parse network parameter into transport address structure */
 	if (!pgm_getaddrinfo (g_network, NULL, &res, &pgm_err)) {
-		g_error ("parsing network parameter: %s", pgm_err->message);
+		pgm_ex_error ("parsing network parameter: %s", pgm_err->message);
 		goto err_abort;
 	}
 
 	sa_family = res->ai_send_addrs[0].gsr_group.ss_family;
 
 	if (g_udp_encap_port) {
-		g_message ("create PGM/UDP socket.");
+		pgm_ex_message ("create PGM/UDP socket.");
 		if (!pgm_socket (&g_sock, sa_family, SOCK_SEQPACKET, IPPROTO_UDP, &pgm_err)) {
-			g_error ("socket: %s", pgm_err->message);
+			pgm_ex_error ("socket: %s", pgm_err->message);
 			goto err_abort;
 		}
 		pgm_setsockopt (g_sock, IPPROTO_PGM, PGM_UDP_ENCAP_UCAST_PORT, &g_udp_encap_port, sizeof(g_udp_encap_port));
 		pgm_setsockopt (g_sock, IPPROTO_PGM, PGM_UDP_ENCAP_MCAST_PORT, &g_udp_encap_port, sizeof(g_udp_encap_port));
 	} else {
-		g_message ("create PGM/IP socket.");
+		pgm_ex_message ("create PGM/IP socket.");
 		if (!pgm_socket (&g_sock, sa_family, SOCK_SEQPACKET, IPPROTO_PGM, &pgm_err)) {
-			g_error ("socket: %s", pgm_err->message);
+			pgm_ex_error ("socket: %s", pgm_err->message);
 			goto err_abort;
 		}
 	}
@@ -300,7 +301,7 @@ on_startup (void)
 	addr.sa_port = g_port ? g_port : DEFAULT_DATA_DESTINATION_PORT;
 	addr.sa_addr.sport = DEFAULT_DATA_SOURCE_PORT;
 	if (!pgm_gsi_create_from_hostname (&addr.sa_addr.gsi, &pgm_err)) {
-		g_error ("creating GSI: %s", pgm_err->message);
+		pgm_ex_error ("creating GSI: %s", pgm_err->message);
 		goto err_abort;
 	}
 
@@ -315,7 +316,7 @@ on_startup (void)
 			&if_req, sizeof(if_req),	/* rx interface */
 			&pgm_err))
 	{
-		g_error ("binding PGM socket: %s", pgm_err->message);
+		pgm_ex_error ("binding PGM socket: %s", pgm_err->message);
 		goto err_abort;
 	}
 
@@ -338,11 +339,11 @@ on_startup (void)
 	pgm_setsockopt (g_sock, IPPROTO_PGM, PGM_NOBLOCK, &nonblocking, sizeof(nonblocking));
 
 	if (!pgm_connect (g_sock, &pgm_err)) {
-		g_error ("connecting PGM socket: %s", pgm_err->message);
+		pgm_ex_error ("connecting PGM socket: %s", pgm_err->message);
 		goto err_abort;
 	}
 
-	g_message ("startup complete.");
+	pgm_ex_message ("startup complete.");
 	return TRUE;
 
 err_abort:
@@ -364,7 +365,7 @@ err_abort:
 static
 int
 on_data (
-	gconstpointer		data,
+	const void *		data,
 	size_t			len,
 	struct pgm_sockaddr_t*	from
 	)
@@ -376,7 +377,7 @@ on_data (
 	buf[buflen] = '\0';
 	pgm_tsi_print_r (&from->sa_addr, tsi, sizeof(tsi));
 
-	g_message ("\"%s\" (%u bytes from %s)",
+	pgm_ex_message ("\"%s\" (%u bytes from %s)",
 			buf,
 			(unsigned)len,
 			tsi);

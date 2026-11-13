@@ -1,3 +1,5 @@
+name := openpgm
+
 debdate  := $(shell date -R)
 debbuild := dpkgbuild/$(name_ver)
 debian   := dpkgbuild/$(name_ver)/debian

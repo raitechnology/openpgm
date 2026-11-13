@@ -1,7 +1,6 @@
 /* vim:ts=8:sts=8:sw=4:noai:noexpandtab
  *
- * Simple one-sot unreliable sender using the PGM transport.  Depends
- * upon the GLib framework for portability and rapid development.
+ * Simple one-sot unreliable sender using the PGM transport.
  *
  * Copyright (c) 2006-2010 Miru Limited.
  *
@@ -28,8 +27,8 @@
 #include <string.h>
 #include <time.h>
 #include <sys/types.h>
-#include <glib.h>
-#ifdef G_OS_UNIX
+#include "pgm_compat.h"
+#if !defined(_WIN32)
 #	include <netdb.h>
 #	include <unistd.h>
 #	include <arpa/inet.h>
@@ -40,11 +39,11 @@
 #else
 #	include "getopt.h"
 #endif
-#include <pgm/pgm.h>
+#include <pgm_st/pgm.h>
 
 /* example dependencies */
-#include <pgm/backtrace.h>
-#include <pgm/log.h>
+#include <pgm_st/backtrace.h>
+#include <pgm_st/log.h>
 
 
 /* typedefs */
@@ -53,23 +52,23 @@
 
 static int		g_port = 0;
 static const char*	g_network = "";
-static gboolean		g_multicast_loop = FALSE;
+static int		g_multicast_loop = FALSE;
 static int		g_udp_encap_port = 0;
 
 static int		g_max_tpdu = 1500;
 static int		g_max_rte = 400*1000;
 static int		g_sqns = 100;
 
-static gboolean		g_fec = FALSE;
+static int		g_fec = FALSE;
 static int		g_k = 8;
 static int		g_n = 255;
 
 static pgm_sock_t*	g_sock = NULL;
 
-static gboolean create_pgm_socket (void);
+static int create_pgm_socket (void);
 
 
-G_GNUC_NORETURN static
+__attribute__((noreturn)) static
 void
 usage (const char* bin)
 {
@@ -100,7 +99,7 @@ main (
 	pgm_messages_init();
 	log_init();
 	if (!pgm_init (&pgm_err)) {
-		g_error ("Unable to start PGM engine: %s", pgm_err->message);
+		pgm_ex_error ("Unable to start PGM engine: %s", pgm_err->message);
 		pgm_error_free (pgm_err);
 		pgm_messages_shutdown();
 		return EXIT_FAILURE;
@@ -150,7 +149,7 @@ main (
 
 	if (g_fec && ( !g_k || !g_n )) {
 		pgm_messages_shutdown();
-		g_error ("Invalid Reed-Solomon parameters RS(%d, %d).", g_n, g_k);
+		pgm_ex_error ("Invalid Reed-Solomon parameters RS(%d, %d).", g_n, g_k);
 		usage (binary_name);
 	}
 
@@ -165,7 +164,7 @@ main (
 		while (optind < argc) {
 			const int status = pgm_send (g_sock, argv[optind], strlen(argv[optind]) + 1, NULL);
 		        if (PGM_IO_STATUS_NORMAL != status) {
-				g_warning ("pgm_send failed.");
+				pgm_ex_warning ("pgm_send failed.");
 		        }
 			optind++;
 		}
@@ -182,7 +181,7 @@ main (
 }
 
 static
-gboolean
+int
 create_pgm_socket (void)
 {
 	struct pgm_addrinfo_t* res = NULL;
@@ -191,7 +190,7 @@ create_pgm_socket (void)
 
 /* parse network parameter into PGM socket address structure */
 	if (!pgm_getaddrinfo (g_network, NULL, &res, &pgm_err)) {
-		g_error ("Parsing network parameter: %s", pgm_err->message);
+		pgm_ex_error ("Parsing network parameter: %s", pgm_err->message);
 		goto err_abort;
 	}
 
@@ -199,14 +198,14 @@ create_pgm_socket (void)
 
 	if (g_udp_encap_port) {
 		if (!pgm_socket (&g_sock, sa_family, SOCK_SEQPACKET, IPPROTO_UDP, &pgm_err)) {
-			g_error ("Creating PGM/UDP socket: %s", pgm_err->message);
+			pgm_ex_error ("Creating PGM/UDP socket: %s", pgm_err->message);
 			goto err_abort;
 		}
 		pgm_setsockopt (g_sock, IPPROTO_PGM, PGM_UDP_ENCAP_UCAST_PORT, &g_udp_encap_port, sizeof(g_udp_encap_port));
 		pgm_setsockopt (g_sock, IPPROTO_PGM, PGM_UDP_ENCAP_MCAST_PORT, &g_udp_encap_port, sizeof(g_udp_encap_port));
 	} else {
 		if (!pgm_socket (&g_sock, sa_family, SOCK_SEQPACKET, IPPROTO_PGM, &pgm_err)) {
-			g_error ("Creating PGM/IP socket: %s", pgm_err->message);
+			pgm_ex_error ("Creating PGM/IP socket: %s", pgm_err->message);
 			goto err_abort;
 		}
 	}
@@ -252,7 +251,7 @@ create_pgm_socket (void)
 	addr.sa_port = g_port ? g_port : DEFAULT_DATA_DESTINATION_PORT;
 	addr.sa_addr.sport = DEFAULT_DATA_SOURCE_PORT;
 	if (!pgm_gsi_create_from_hostname (&addr.sa_addr.gsi, &pgm_err)) {
-		g_error ("Creating GSI: %s", pgm_err->message);
+		pgm_ex_error ("Creating GSI: %s", pgm_err->message);
 		goto err_abort;
 	}
 
@@ -267,7 +266,7 @@ create_pgm_socket (void)
 			&if_req, sizeof(if_req),	/* rx interface */
 			&pgm_err))
 	{
-		g_error ("Binding PGM socket: %s", pgm_err->message);
+		pgm_ex_error ("Binding PGM socket: %s", pgm_err->message);
 		goto err_abort;
 	}
 
@@ -290,7 +289,7 @@ create_pgm_socket (void)
 	pgm_setsockopt (g_sock, IPPROTO_PGM, PGM_NOBLOCK, &blocking, sizeof(blocking));
 
 	if (!pgm_connect (g_sock, &pgm_err)) {
-		g_error ("Connecting PGM socket: %s", pgm_err->message);
+		pgm_ex_error ("Connecting PGM socket: %s", pgm_err->message);
 		goto err_abort;
 	}
 

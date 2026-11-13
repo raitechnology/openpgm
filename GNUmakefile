@@ -52,7 +52,16 @@ CXX         ?= g++
 cc          := $(CC)
 cpp         := $(CXX)
 clink       := $(CC)
-arch_cflags := -mavx2 -maes -fno-omit-frame-pointer
+ifeq ($(filter $(uname_m),aarch64 arm64),$(uname_m))
+  arch_cflags  := -march=armv8-a+crc -fno-omit-frame-pointer
+  arch_defines := -DHAVE_RDTSC
+else ifeq ($(filter $(uname_m),x86_64 i686 i386),$(uname_m))
+  arch_cflags  := -mavx2 -maes -fno-omit-frame-pointer
+  arch_defines := -DHAVE_RDTSC -DUSE_GALOIS_SSE3
+else
+  arch_cflags  := -fno-omit-frame-pointer
+  arch_defines :=
+endif
 gcc_wflags  := -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-stringop-truncation -Wno-cpp
 # if windows cross compile
 ifeq (true,$(mingw))
@@ -91,7 +100,6 @@ DEFINES     ?= -D_REENTRANT \
 	       -DHAVE_PROC_CPUINFO \
 	       -DHAVE_BACKTRACE \
 	       -DHAVE_DEV_RTC \
-	       -DHAVE_RDTSC \
 	       -DHAVE_DEV_HPET \
 	       -DHAVE_POLL \
 	       -DHAVE_EPOLL_CTL \
@@ -113,7 +121,6 @@ DEFINES     ?= -D_REENTRANT \
 	       -DUSE_DUMB_RWSPINLOCK \
 	       -DUSE_GALOIS_MUL_LUT \
 	       -DDISABLE_IP_MULTICAST_ALL \
-	       -DUSE_GALOIS_SSE3 \
                -DNO_PGM_NOTIFY -DNO_PGM_THREADS
 WIN_DEFS    ?= -DWIN32 \
 	       -D_CRT_SECURE_NO_WARNINGS \
@@ -132,7 +139,7 @@ sock_lib    := -lws2_32 -lpsapi -lwinmm -liphlpapi
 math_lib    := -lm
 thread_lib  :=
 else
-defines     := $(DEFINES)
+defines     := $(DEFINES) $(arch_defines)
 sock_lib    :=
 math_lib    := -lm
 thread_lib  := -pthread -lrt
@@ -218,6 +225,37 @@ all_dirs    += $(bind) $(libd) $(objd) $(dependd)
 all_libs    += $(libd)/libopenpgm_st.a $(libd)/libopenpgm_st.$(dll)
 
 all_dirs := $(bind) $(libd) $(objd) $(dependd)
+
+$(objd)/pgmdump.o: openpgm/pgm/examples/pgmdump.c
+	$(cc) $(cflags) $(includes) $(defines) -c $< -o $@
+
+$(objd)/pgmrecv.o: openpgm/pgm/examples/pgmrecv.c
+	$(cc) $(cflags) $(includes) $(defines) -DCONFIG_HAVE_POLL -c $< -o $@
+
+$(objd)/pgmtop.o: openpgm/pgm/examples/pgmtop.c
+	$(cc) $(cflags) $(includes) $(defines) -c $< -o $@
+
+$(objd)/pgmping.o: openpgm/pgm/examples/pgmping.c
+	$(cc) $(cflags) $(includes) $(defines) -c $< -o $@
+
+pgmdump_objs := $(objd)/pgmdump.o
+pgmdump_lnk  := $(libd)/libopenpgm_st.a
+
+pgmrecv_objs := $(objd)/pgmrecv.o
+pgmrecv_lnk  := $(libd)/libopenpgm_st.a
+
+pgmtop_objs  := $(objd)/pgmtop.o
+pgmtop_lnk   := $(libd)/libopenpgm_st.a -lncurses -lpanel
+
+pgmping_objs := $(objd)/pgmping.o
+pgmping_lnk  := $(libd)/libopenpgm_st.a
+
+$(bind)/pgmdump$(exe): $(pgmdump_objs) $(libd)/libopenpgm_st.a
+$(bind)/pgmrecv$(exe): $(pgmrecv_objs) $(libd)/libopenpgm_st.a
+$(bind)/pgmtop$(exe): $(pgmtop_objs) $(libd)/libopenpgm_st.a
+$(bind)/pgmping$(exe): $(pgmping_objs) $(libd)/libopenpgm_st.a
+
+all_exes += $(bind)/pgmdump$(exe) $(bind)/pgmrecv$(exe) $(bind)/pgmtop$(exe) $(bind)/pgmping$(exe)
 
 # the default targets
 .PHONY: all
@@ -318,17 +356,22 @@ else
 install_prefix = $(DESTDIR)/usr
 endif
 
+# library/header names below match the openpgm_st rename (single-threaded
+# variant, kept distinct from a threaded "pgm" build) -- this target is
+# only exercised by RPM/DEB packaging, not the ordinary dist_bins build,
+# which is why it still had the pre-rename libopenpgm.*/include/pgm/*.h
+# names until now.
 install: dist_bins
 	install -d $(install_prefix)/lib $(install_prefix)/bin
-	install -d $(install_prefix)/include/pgm
-	for f in $(libd)/libopenpgm.* ; do \
+	install -d $(install_prefix)/include/pgm_st
+	for f in $(libd)/libopenpgm_st.* ; do \
 	if [ -h $$f ] ; then \
 	cp -a $$f $(install_prefix)/lib ; \
 	else \
 	install $$f $(install_prefix)/lib ; \
 	fi ; \
 	done
-	install -m 644 openpgm/pgm/include/pgm/*.h $(install_prefix)/include/pgm
+	install -m 644 openpgm/pgm/include/pgm_st/*.h $(install_prefix)/include/pgm_st
 
 $(objd)/%.o: openpgm/pgm/%.c
 	$(cc) $(cflags) $(includes) $(defines) $($(notdir $*)_includes) $($(notdir $*)_defines) -c $< -o $@

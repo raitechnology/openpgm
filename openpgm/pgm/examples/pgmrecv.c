@@ -1,6 +1,6 @@
 /* vim:ts=8:sts=8:sw=4:noai:noexpandtab
  *
- * Simple receiver using the PGM socket and the GLib framework.
+ * Simple receiver using the PGM socket and a plain poll()/pthread loop.
  *
  * Copyright (c) 2006-2010 Miru Limited.
  *
@@ -19,8 +19,11 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
 
+#include <assert.h>
 #include <errno.h>
 #include <locale.h>
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,9 +32,11 @@
 #ifdef CONFIG_HAVE_EPOLL
 #	include <sys/epoll.h>
 #endif
+#ifdef HAVE_BACKTRACE
+#	include <execinfo.h>
+#endif
 #include <sys/types.h>
-#include <glib.h>
-#ifdef G_OS_UNIX
+#ifndef _WIN32
 #	include <netdb.h>
 #	include <arpa/inet.h>
 #	include <netinet/in.h>
@@ -43,7 +48,7 @@
 #else
 #	include "getopt.h"
 #endif
-#include <pgm/pgm.h>
+#include <pgm_st/pgm.h>
 #ifdef CONFIG_WITH_HTTP
 #	include <pgm/http.h>
 #endif
@@ -51,10 +56,18 @@
 #	include <pgm/snmp.h>
 #endif
 
-/* example dependencies */
-#include <pgm/backtrace.h>
-#include <pgm/log.h>
-#include <pgm/signal.h>
+/* example dependencies.  This file used to also pull in <pgm/log.h>,
+ * <pgm/backtrace.h> and <pgm/signal.h> for log_init()/on_sigsegv()/
+ * pgm_signal_install(), but those are implemented in openpgm/pgm/log.c,
+ * backtrace.c and signal.c, which are only ever compiled into the
+ * GLib-dependent "libpgmex" support archive (see
+ * openpgm/pgm/SConscript.libpgmex) -- signal.c in particular dispatches
+ * through a GIOChannel on the default GLib main context, so it cannot
+ * fire at all once there is no GLib main loop running.  Dropping GLib
+ * from this example means not linking that archive either, so logging,
+ * the crash handler, and signal-safe shutdown are reimplemented locally
+ * below without any GLib dependency. */
+#include "pgm_compat.h"
 
 
 /* globals */
@@ -62,32 +75,42 @@
 static int		g_port = 0;
 static const char*	g_network = "";
 static const char*	g_source = "";
-static gboolean		g_multicast_loop = FALSE;
+static int		g_multicast_loop = FALSE;
 static int		g_udp_encap_port = 0;
 
 static int		g_max_tpdu = 1500;
 static int		g_sqns = 100;
 
 static pgm_sock_t*	g_sock = NULL;
-static GThread*		g_thread = NULL;
-static GMainLoop*	g_loop = NULL;
-static gboolean		g_quit;
-#ifdef G_OS_UNIX
-static int		g_quit_pipe[2];
-static void on_signal (int, gpointer);
+static pthread_t	g_thread;
+static int		g_thread_valid = 0;
+static volatile sig_atomic_t g_quit = 0;
+#ifndef _WIN32
+static int		g_quit_pipe[2] = { -1, -1 };
+static void on_signal (int);
 #else
 static HANDLE		g_quit_event;
 static BOOL on_console_ctrl (DWORD);
 #endif
 
-static gboolean on_startup (gpointer);
-static gboolean on_mark (gpointer);
+static int on_startup (void);
+static void on_mark (void);
 
-static gpointer receiver_thread (gpointer);
+static void* receiver_thread (void*);
 static int on_msgv (struct pgm_msgv_t*, size_t);
 
+static void request_quit (void);
 
-G_GNUC_NORETURN static void
+
+static int64_t
+monotonic_ms (void)
+{
+	struct timespec ts;
+	clock_gettime (CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+PGM_GNUC_NORETURN static void
 usage (
 	const char*	bin
 	)
@@ -107,6 +130,24 @@ usage (
 	exit (EXIT_SUCCESS);
 }
 
+/* Dump a best-effort backtrace to stderr and abort.  Replaces
+ * on_sigsegv() from openpgm/pgm/backtrace.c, see comment at the top of
+ * this file. */
+static PGM_GNUC_NORETURN void
+on_sigsegv (
+	PGM_GNUC_UNUSED int signum
+	)
+{
+#ifdef HAVE_BACKTRACE
+	void* array[64];
+	const int size = backtrace (array, PGM_N_ELEMENTS (array));
+	fprintf (stderr, "\n======= Backtrace: =========\n");
+	backtrace_symbols_fd (array, size, STDERR_FILENO);
+	fflush (stderr);
+#endif
+	abort ();
+}
+
 int
 main (
 	int		argc,
@@ -115,27 +156,26 @@ main (
 {
 	pgm_error_t* pgm_err = NULL;
 #ifdef CONFIG_WITH_HTTP
-	gboolean enable_http = FALSE;
+	int enable_http = FALSE;
 #endif
 #ifdef CONFIG_WITH_SNMP
-	gboolean enable_snmpx = FALSE;
+	int enable_snmpx = FALSE;
 #endif
 
 	setlocale (LC_ALL, "");
 
-/* pre-initialise PGM messages module to add hook for GLib logging */
+/* pre-initialise PGM messages module; with no handler installed it falls
+ * back to writing straight to stdout, see pgm_log_set_handler()'s
+ * default in openpgm/pgm/messages.c. */
 	pgm_messages_init();
-	log_init ();
-	g_message ("pgmrecv");
+	pgm_ex_message ("pgmrecv");
 
 	if (!pgm_init (&pgm_err)) {
-		g_error ("Unable to start PGM engine: %s", (pgm_err && pgm_err->message) ? pgm_err->message : "(null)");
+		pgm_ex_error ("Unable to start PGM engine: %s", (pgm_err && pgm_err->message) ? pgm_err->message : "(null)");
 		pgm_error_free (pgm_err);
 		pgm_messages_shutdown();
 		return EXIT_FAILURE;
 	}
-
-	g_thread_init (NULL);
 
 /* parse program arguments */
 	const char* binary_name = strrchr (argv[0], '/');
@@ -195,7 +235,7 @@ main (
 #ifdef CONFIG_WITH_HTTP
 	if (enable_http) {
 		if (!pgm_http_init (PGM_HTTP_DEFAULT_SERVER_PORT, &pgm_err)) {
-			g_error ("Unable to start HTTP interface: %s", pgm_err->message);
+			pgm_ex_error ("Unable to start HTTP interface: %s", pgm_err->message);
 			pgm_error_free (pgm_err);
 			pgm_shutdown();
 			pgm_messages_shutdown();
@@ -206,7 +246,7 @@ main (
 #ifdef CONFIG_WITH_SNMP
 	if (enable_snmpx) {
 		if (!pgm_snmp_init (&pgm_err)) {
-			g_error ("Unable to start SNMP interface: %s", pgm_err->message);
+			pgm_ex_error ("Unable to start SNMP interface: %s", pgm_err->message);
 			pgm_error_free (pgm_err);
 #ifdef CONFIG_WITH_HTTP
 			if (enable_http)
@@ -219,56 +259,92 @@ main (
 	}
 #endif
 
-	g_loop = g_main_loop_new (NULL, FALSE);
-
-	g_quit = FALSE;
+	g_quit = 0;
 
 /* setup signal handlers */
 	signal (SIGSEGV, on_sigsegv);
 #ifdef SIGHUP
 	signal (SIGHUP,  SIG_IGN);
 #endif
-#ifdef G_OS_UNIX
+#ifndef _WIN32
 	const int e = pipe (g_quit_pipe);
-	g_assert (0 == e);
-	pgm_signal_install (SIGINT,  on_signal, g_loop);
-	pgm_signal_install (SIGTERM, on_signal, g_loop);
+	assert (0 == e);
+	signal (SIGINT,  on_signal);
+	signal (SIGTERM, on_signal);
 #else
 	g_quit_event = CreateEvent (NULL, TRUE, FALSE, TEXT("QuitEvent"));
 	SetConsoleCtrlHandler ((PHANDLER_ROUTINE)on_console_ctrl, TRUE);
 	setvbuf (stdout, (char *) NULL, _IONBF, 0);
 #endif
 
-/* delayed startup */
-	g_message ("scheduling startup.");
-	g_timeout_add (0, (GSourceFunc)on_startup, NULL);
+/* delayed startup: the original scheduled this via g_timeout_add(0, ...)
+ * to run once the loop started; here it simply runs immediately before
+ * the loop since there is nothing else to dispatch first. */
+	pgm_ex_message ("scheduling startup.");
+	const int started = on_startup ();
 
-/* dispatch loop */
-	g_message ("entering main event loop ... ");
-	g_main_loop_run (g_loop);
+/* dispatch loop: only the quit request and the 10s "mark" tick are
+ * waited on here -- all PGM socket I/O happens inside receiver_thread(),
+ * which already used a native poll()/epoll()/select() wait (see
+ * CONFIG_HAVE_EPOLL/CONFIG_HAVE_POLL below) with no GLib involvement. */
+	if (started) {
+		pgm_ex_message ("entering main event loop ... ");
 
-	g_message ("event loop terminated, cleaning up.");
+		int64_t next_mark = monotonic_ms () + (10 * 1000);
+		while (!g_quit) {
+#ifndef _WIN32
+			struct pollfd fds[1];
+			fds[0].fd = g_quit_pipe[0]; fds[0].events = POLLIN; fds[0].revents = 0;
+
+			int64_t timeout = next_mark - monotonic_ms ();
+			if (timeout < 0) timeout = 0;
+
+			const int ready = poll (fds, 1, (int)timeout);
+			if (ready < 0) {
+				if (EINTR == errno) continue;
+				perror ("pgmrecv: poll() failed");
+				break;
+			}
+
+			if (monotonic_ms () >= next_mark) {
+				on_mark ();
+				next_mark += (10 * 1000);
+			}
+
+			if (fds[0].revents & POLLIN)
+				break;		/* quit requested */
+#else
+			DWORD timeout = (DWORD)(next_mark - monotonic_ms ());
+			if ((int64_t)timeout < 0) timeout = 0;
+			const DWORD rc = WaitForSingleObject (g_quit_event, timeout);
+			if (monotonic_ms () >= next_mark) {
+				on_mark ();
+				next_mark += (10 * 1000);
+			}
+			if (WAIT_OBJECT_0 == rc)
+				break;
+#endif
+		}
+
+		pgm_ex_message ("event loop terminated, cleaning up.");
+	}
 
 /* cleanup */
-	g_quit = TRUE;
-#ifdef G_OS_UNIX
-	const char one = '1';
-	const size_t writelen = write (g_quit_pipe[1], &one, sizeof(one));
-	g_assert (sizeof(one) == writelen);
-	g_thread_join (g_thread);
+	request_quit ();
+#ifndef _WIN32
+	if (g_thread_valid)
+		pthread_join (g_thread, NULL);
 	close (g_quit_pipe[0]);
 	close (g_quit_pipe[1]);
 #else
 	WSASetEvent (g_quit_event);
-	g_thread_join (g_thread);
+	if (g_thread_valid)
+		pthread_join (g_thread, NULL);
 	WSACloseEvent (g_quit_event);
 #endif
 
-	g_main_loop_unref (g_loop);
-	g_loop = NULL;
-
 	if (g_sock) {
-		g_message ("closing PGM socket.");
+		pgm_ex_message ("closing PGM socket.");
 
 		pgm_close (g_sock, TRUE);
 		g_sock = NULL;
@@ -283,25 +359,42 @@ main (
 		pgm_snmp_shutdown();
 #endif
 
-	g_message ("PGM engine shutdown.");
+	pgm_ex_message ("PGM engine shutdown.");
 	pgm_shutdown();
-	g_message ("finished.");
+	pgm_ex_message ("finished.");
 	pgm_messages_shutdown();
-	return EXIT_SUCCESS;
+	return started ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
-#ifdef G_OS_UNIX
+/* Request shutdown from either a signal handler or a worker thread.
+ * Only async-signal-safe calls (sig_atomic_t store, write()) are used so
+ * this may be invoked directly from signal context -- this preserves the
+ * original self-pipe/quit-pipe pattern so poll()/epoll()/select() calls
+ * blocked on g_quit_pipe[0] (both here and inside receiver_thread()) wake
+ * up immediately instead of relying on an unsafe flag-only check. */
+static void
+request_quit (void)
+{
+	g_quit = 1;
+#ifndef _WIN32
+	const char one = '1';
+	ssize_t ignored = write (g_quit_pipe[1], &one, sizeof (one));
+	(void)ignored;
+#endif
+}
+
+#ifndef _WIN32
 static
 void
 on_signal (
-	int		signum,
-	gpointer	user_data
+	int		signum
 	)
 {
-	GMainLoop* loop = (GMainLoop*)user_data;
-	g_message ("on_signal (signum:%d user_data:%p)",
-		   signum, user_data);
-	g_main_loop_quit (loop);
+	static const char msg[] = "on_signal\n";
+	ssize_t ignored = write (STDOUT_FILENO, msg, sizeof (msg) - 1);
+	(void)ignored;
+	(void)signum;
+	request_quit ();
 }
 #else
 static
@@ -310,44 +403,42 @@ on_console_ctrl (
 	DWORD		dwCtrlType
 	)
 {
-	g_message ("on_console_ctrl (dwCtrlType:%lu)", (unsigned long)dwCtrlType);
-	g_main_loop_quit (g_loop);
+	pgm_ex_message ("on_console_ctrl (dwCtrlType:%lu)", (unsigned long)dwCtrlType);
+	request_quit ();
 	return TRUE;
 }
-#endif /* !G_OS_UNIX */
+#endif /* !_WIN32 */
 
 static
-gboolean
-on_startup (
-	G_GNUC_UNUSED gpointer data
-	)
+int
+on_startup (void)
 {
 	struct pgm_addrinfo_t* res = NULL;
 	pgm_error_t* pgm_err = NULL;
 	sa_family_t sa_family = AF_UNSPEC;
 
-	g_message ("startup.");
+	pgm_ex_message ("startup.");
 
 /* parse network parameter into transport address structure */
 	if (!pgm_getaddrinfo (g_network, NULL, &res, &pgm_err)) {
-		g_error ("parsing network parameter: %s", pgm_err->message);
+		pgm_ex_error ("parsing network parameter: %s", pgm_err->message);
 		goto err_abort;
 	}
 
 	sa_family = res->ai_send_addrs[0].gsr_group.ss_family;
 
 	if (g_udp_encap_port) {
-		g_message ("create PGM/UDP socket.");
+		pgm_ex_message ("create PGM/UDP socket.");
 		if (!pgm_socket (&g_sock, sa_family, SOCK_SEQPACKET, IPPROTO_UDP, &pgm_err)) {
-			g_error ("socket: %s", pgm_err->message);
+			pgm_ex_error ("socket: %s", pgm_err->message);
 			goto err_abort;
 		}
 		pgm_setsockopt (g_sock, IPPROTO_PGM, PGM_UDP_ENCAP_UCAST_PORT, &g_udp_encap_port, sizeof(g_udp_encap_port));
 		pgm_setsockopt (g_sock, IPPROTO_PGM, PGM_UDP_ENCAP_MCAST_PORT, &g_udp_encap_port, sizeof(g_udp_encap_port));
 	} else {
-		g_message ("create PGM/IP socket.");
+		pgm_ex_message ("create PGM/IP socket.");
 		if (!pgm_socket (&g_sock, sa_family, SOCK_SEQPACKET, IPPROTO_PGM, &pgm_err)) {
-			g_error ("socket: %s", pgm_err->message);
+			pgm_ex_error ("socket: %s", pgm_err->message);
 			goto err_abort;
 		}
 	}
@@ -387,7 +478,7 @@ on_startup (
 	addr.sa_port = g_port ? g_port : DEFAULT_DATA_DESTINATION_PORT;
 	addr.sa_addr.sport = DEFAULT_DATA_SOURCE_PORT;
 	if (!pgm_gsi_create_from_hostname (&addr.sa_addr.gsi, &pgm_err)) {
-		g_error ("creating GSI: %s", pgm_err->message);
+		pgm_ex_error ("creating GSI: %s", pgm_err->message);
 		goto err_abort;
 	}
 
@@ -402,7 +493,7 @@ on_startup (
 			&if_req, sizeof(if_req),	/* rx interface */
 			&pgm_err))
 	{
-		g_error ("binding PGM socket: %s", pgm_err->message);
+		pgm_ex_error ("binding PGM socket: %s", pgm_err->message);
 		goto err_abort;
 	}
 
@@ -411,6 +502,7 @@ on_startup (
 		pgm_setsockopt (g_sock, IPPROTO_PGM, PGM_JOIN_GROUP, &res->ai_recv_addrs[i], sizeof(struct pgm_group_source_req));
 	pgm_setsockopt (g_sock, IPPROTO_PGM, PGM_SEND_GROUP, &res->ai_send_addrs[0], sizeof(struct pgm_group_source_req));
 	pgm_freeaddrinfo (res);
+	res = NULL;
 
 /* set IP parameters */
 	const int nonblocking = 1,
@@ -425,31 +517,24 @@ on_startup (
 	pgm_setsockopt (g_sock, IPPROTO_PGM, PGM_NOBLOCK, &nonblocking, sizeof(nonblocking));
 
 	if (!pgm_connect (g_sock, &pgm_err)) {
-		g_error ("connecting PGM socket: %s", pgm_err->message);
+		pgm_ex_error ("connecting PGM socket: %s", pgm_err->message);
 		goto err_abort;
 	}
 
 /* create receiver thread */
-	GError* glib_err = NULL;
-	g_thread = g_thread_create_full (receiver_thread,
-					 g_sock,
-					 0,
-					 TRUE,
-					 TRUE,
-					 G_THREAD_PRIORITY_HIGH,
-					 &glib_err);
-	if (!g_thread) {
-		g_error ("g_thread_create_full failed errno %i: \"%s\"", glib_err->code, glib_err->message);
-		g_error_free (glib_err);
+	const int rc = pthread_create (&g_thread, NULL, receiver_thread, g_sock);
+	if (0 != rc) {
+		pgm_ex_error ("pthread_create failed errno %i: \"%s\"", rc, strerror (rc));
 		goto err_abort;
 	}
+	g_thread_valid = 1;
 
-/* period timer to indicate some form of life */
-// TODO: Gnome 2.14: replace with g_timeout_add_seconds()
-	g_timeout_add(10 * 1000, (GSourceFunc)on_mark, NULL);
+/* period timer to indicate some form of life is handled directly in the
+ * poll()/WaitForSingleObject() loop in main(), see "next_mark" there --
+ * this used to be g_timeout_add(10 * 1000, on_mark). */
 
-	g_message ("startup complete.");
-	return FALSE;
+	pgm_ex_message ("startup complete.");
+	return TRUE;
 
 err_abort:
 	if (NULL != g_sock) {
@@ -464,7 +549,6 @@ err_abort:
 		pgm_error_free (pgm_err);
 		pgm_err = NULL;
 	}
-	g_main_loop_quit (g_loop);
 	return FALSE;
 }
 
@@ -472,19 +556,16 @@ err_abort:
  */
 
 static
-gboolean
-on_mark (
-	G_GNUC_UNUSED gpointer data
-	)
+void
+on_mark (void)
 {
-	g_message ("-- MARK --");
-	return TRUE;
+	pgm_ex_message ("-- MARK --");
 }
 
 static
-gpointer
+void*
 receiver_thread (
-	gpointer	data
+	void*	data
 	)
 {
 	pgm_sock_t* rx_sock = (pgm_sock_t*)data;
@@ -496,15 +577,13 @@ receiver_thread (
 	struct epoll_event events[ev_len];	/* wait for maximum 1 event */
 	const int efd = epoll_create (IP_MAX_MEMBERSHIPS);
 	if (efd < 0) {
-		g_error ("epoll_create failed errno %i: \"%s\"", errno, strerror(errno));
-		g_main_loop_quit (g_loop);
+		pgm_ex_error ("epoll_create failed errno %i: \"%s\"", errno, strerror(errno));
 		return NULL;
 	}
 
 	if (pgm_epoll_ctl (rx_sock, efd, EPOLL_CTL_ADD, EPOLLIN) < 0)
 	{
-		g_error ("pgm_epoll_ctl failed errno %i: \"%s\"", errno, strerror(errno));
-		g_main_loop_quit (g_loop);
+		pgm_ex_error ("pgm_epoll_ctl failed errno %i: \"%s\"", errno, strerror(errno));
 		return NULL;
 	}
 	struct epoll_event event;
@@ -512,17 +591,16 @@ receiver_thread (
 	event.data.fd = g_quit_pipe[0];
 	if (epoll_ctl (efd, EPOLL_CTL_ADD, g_quit_pipe[0], &event) < 0)
 	{
-		g_error ("epoll_ctl failed errno %i: \"%s\"", errno, strerror(errno));
-		g_main_loop_quit (g_loop);
+		pgm_ex_error ("epoll_ctl failed errno %i: \"%s\"", errno, strerror(errno));
 		return NULL;
 	}
 #elif defined(CONFIG_HAVE_POLL)
 	int n_fds = 2;
 	struct pollfd fds[ 1 + n_fds ];
-#elif defined(G_OS_UNIX) /* HAVE_SELECT */
+#elif !defined(_WIN32) /* HAVE_SELECT */
 	int n_fds;
 	fd_set readfds;
-#else /* G_OS_WIN32 */
+#else /* _WIN32 */
 	SOCKET recv_sock, pending_sock;
 	DWORD cEvents = PGM_RECV_SOCKET_READ_COUNT + 1;
 	WSAEVENT waitEvents[ PGM_RECV_SOCKET_READ_COUNT + 1 ];
@@ -548,7 +626,7 @@ receiver_thread (
 		pgm_error_t* pgm_err = NULL;
 		const int status = pgm_recvmsgv (rx_sock,
 					         msgv,
-					         G_N_ELEMENTS(msgv),
+					         PGM_N_ELEMENTS(msgv),
 					         0,
 					         &len,
 					         &pgm_err);
@@ -572,7 +650,7 @@ receiver_thread (
 block:
 #ifdef CONFIG_HAVE_EPOLL
 			timeout = PGM_IO_STATUS_WOULD_BLOCK == status ? -1 : ((tv.tv_sec * 1000) + (tv.tv_usec / 1000));
-			epoll_wait (efd, events, G_N_ELEMENTS(events), timeout /* ms */);
+			epoll_wait (efd, events, PGM_N_ELEMENTS(events), timeout /* ms */);
 #elif defined(CONFIG_HAVE_POLL)
 			timeout = PGM_IO_STATUS_WOULD_BLOCK == status ? -1 : ((tv.tv_sec * 1000) + (tv.tv_usec / 1000));
 			memset (fds, 0, sizeof(fds));
@@ -580,13 +658,13 @@ block:
 			fds[0].events = POLLIN;
 			pgm_poll_info (rx_sock, &fds[1], &n_fds, POLLIN);
 			poll (fds, 1 + n_fds, timeout /* ms */);
-#elif defined(G_OS_UNIX) /* HAVE_SELECT */
+#elif !defined(_WIN32) /* HAVE_SELECT */
 			FD_ZERO(&readfds);
 			FD_SET(g_quit_pipe[0], &readfds);
 			n_fds = g_quit_pipe[0] + 1;
 			pgm_select_info (rx_sock, &readfds, NULL, &n_fds);
 			select (n_fds, &readfds, NULL, NULL, PGM_IO_STATUS_RATE_LIMITED == status ? &tv : NULL);
-#else /* G_OS_WIN32 */
+#else /* _WIN32 */
 			dwTimeout = PGM_IO_STATUS_WOULD_BLOCK == status ? WSA_INFINITE : ((tv.tv_sec * 1000) + (tv.tv_usec / 1000));
 			dwEvents = WSAWaitForMultipleEvents (cEvents, waitEvents, FALSE, dwTimeout, FALSE);
 			switch (dwEvents) {
@@ -599,7 +677,7 @@ block:
 
 		default:
 			if (pgm_err) {
-				g_warning ("%s", pgm_err->message);
+				pgm_ex_warning ("%s", pgm_err->message);
 				pgm_error_free (pgm_err);
 				pgm_err = NULL;
 			}
@@ -610,12 +688,9 @@ block:
 
 #ifdef CONFIG_HAVE_EPOLL
 	close (efd);
-#elif defined(G_OS_WIN32)
+#elif defined(_WIN32)
 	WSACloseEvent (waitEvents[1]);
 	WSACloseEvent (waitEvents[2]);
-#  if (__STDC_VERSION__ < 199901L)
-	g_free (waitHandles);
-#  endif
 #endif
 	return NULL;
 }
@@ -627,27 +702,27 @@ on_msgv (
 	size_t			len
 	)
 {
-        g_message ("(%u bytes)",
+        pgm_ex_message ("(%u bytes)",
                         (unsigned)len);
 
-        guint i = 0;
+        unsigned i = 0;
 /* for each apdu */
 	do {
                 const struct pgm_sk_buff_t* pskb = msgv[i].msgv_skb[0];
-		gsize apdu_len = 0;
+		size_t apdu_len = 0;
 		for (unsigned j = 0; j < msgv[i].msgv_len; j++)
 			apdu_len += msgv[i].msgv_skb[j]->len;
-/* truncate to first fragment to make GLib printing happy */
+/* truncate to first fragment to keep the printed line a reasonable length */
 		char buf[2048], tsi[PGM_TSISTRLEN];
-		const gsize buflen = MIN(sizeof(buf) - 1, pskb->len);
+		const size_t buflen = MIN(sizeof(buf) - 1, pskb->len);
 		strncpy (buf, (const char*)pskb->data, buflen);
 		buf[buflen] = '\0';
 		pgm_tsi_print_r (&pskb->tsi, tsi, sizeof(tsi));
 		if (msgv[i].msgv_len > 1)
-			g_message ("\t%u: \"%s\" ... (%" G_GSIZE_FORMAT " bytes from %s)",
+			pgm_ex_message ("\t%u: \"%s\" ... (%zu bytes from %s)",
 				   i, buf, apdu_len, tsi);
 		else
-			g_message ("\t%u: \"%s\" (%" G_GSIZE_FORMAT " bytes from %s)",
+			pgm_ex_message ("\t%u: \"%s\" (%zu bytes from %s)",
 				   i, buf, apdu_len, tsi);
 		i++;
 		len -= apdu_len;

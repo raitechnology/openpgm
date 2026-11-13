@@ -41,7 +41,7 @@
 #ifdef __APPLE__
 #	include <pgm/in.h>
 #endif
-#include <pgm/pgm.h>
+#include <pgm_st/pgm.h>
 
 
 /* globals */
