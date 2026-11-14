@@ -1,4 +1,4 @@
-name := openpgm
+#name := openpgmst
 
 debdate  := $(shell date -R)
 debbuild := dpkgbuild/$(name_ver)

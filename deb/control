@@ -1,4 +1,4 @@
-Source: openpgm
+Source: openpgmst
 Section: devel
 Priority: optional
 Maintainer: Chris Anderson <chris@raitechnology.com>
@@ -6,7 +6,7 @@ Build-Depends: debhelper (>= 9), chrpath
 Standards-Version: 3.9.5
 Homepage: https://www.github.com/raitechnology/openpgm
 
-Package: openpgm
+Package: openpgmst
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}
 Description: PGM protocol
