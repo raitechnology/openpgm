@@ -38,13 +38,22 @@
 static
 void
 __cpuidex (int cpu_info[4], int function_id, int subfunction_id) {
+/* cpuid clobbers rbx, which is callee-saved (and the PIC base register),
+ * so it must be saved around the instruction.  The previous version used
+ * %edi as scratch without listing it as a clobber: rdi still held the
+ * cpu_info pointer, so the results were written through a corrupted
+ * pointer depending on register allocation (crash in pgm_init on -O3).
+ * Binding a register variable to ebx makes GCC save/restore it itself. */
+  uint32_t eax = (uint32_t)function_id, ebx;
+  uint32_t ecx = (uint32_t)subfunction_id, edx;
   __asm__ volatile (
-    "mov %%ebx, %%edi\n"
     "cpuid\n"
-    "xchg %%edi, %%ebx\n"
-    : "=a"(cpu_info[0]), "=D"(cpu_info[1]), "=c"(cpu_info[2]), "=d"(cpu_info[3])
-    : "a"(function_id), "c"(subfunction_id)
+    : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx)
   );
+  cpu_info[0] = (int)eax;
+  cpu_info[1] = (int)ebx;
+  cpu_info[2] = (int)ecx;
+  cpu_info[3] = (int)edx;
 }
 
 // _xgetbv returns the value of an Intel Extended Control Register (XCR).
