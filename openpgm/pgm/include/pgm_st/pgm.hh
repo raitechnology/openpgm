@@ -26,8 +26,8 @@
 #	pragma once
 #endif // defined(_MSC_VER) && (_MSC_VER >= 1200)
 
-#include <pgm/pgm_socket.hh>
-#include <pgm/ip/pgm_endpoint.hh>
-#include <pgm/ip/pgm.hh>
+#include <pgm_st/pgm_socket.hh>
+#include <pgm_st/ip/pgm_endpoint.hh>
+#include <pgm_st/ip/pgm.hh>
 
 #endif /* __PGM_HH__ */

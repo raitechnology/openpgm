@@ -32,9 +32,102 @@
 #ifndef __PGM_EXAMPLES_PGM_COMPAT_H__
 #define __PGM_EXAMPLES_PGM_COMPAT_H__
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include <time.h>
+
+#ifdef _WIN32
+/* winsock2.h defines struct pollfd (a.k.a. WSAPOLLFD) with a SOCKET in
+ * .fd, and POLLIN/POLLOUT; WSAPoll() takes that struct directly.  There
+ * is no <poll.h> on Windows, so examples that follow the portable
+ * "poll() on the PGM fds" pattern need this shim instead. */
+#	include <winsock2.h>
+#	include <ws2tcpip.h>
+#	include <windows.h>
+#	include <pthread.h>
+#	include <time.h>
+#	ifndef PGM_EX_POLL_SHIM
+#	define PGM_EX_POLL_SHIM
+
+static inline int
+pgm_ex_poll (struct pollfd* fds, unsigned long nfds, int timeout)
+{
+	return WSAPoll (fds, nfds, timeout);
+}
+
+#	define poll(fds, nfds, timeout)	pgm_ex_poll((fds), (unsigned long)(nfds), (timeout))
+#	endif
+
+/* Windows has no pipe() that poll() can wait on, so the examples' quit
+ * self-pipe is a loopback socket pair -- the same trick the library uses
+ * for its own notifications (impl/notify.h). */
+typedef SOCKET pgm_ex_fd_t;
+#	define PGM_EX_PATH_SEP	0x5c	/* backslash */
+#	define PGM_EX_INVALID_FD	INVALID_SOCKET
+#	define PGM_EX_MSG_DONTWAIT	0	/* socket is made non-blocking instead */
+
+static inline int
+pgm_ex_pipe (pgm_ex_fd_t s[2])
+{
+	struct sockaddr_in addr;
+	SOCKET listener = socket (AF_INET, SOCK_STREAM, 0);
+	if (listener == INVALID_SOCKET)
+		return -1;
+	memset (&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = inet_addr ("127.0.0.1");
+	int addrlen = sizeof(addr);
+	if (SOCKET_ERROR == bind (listener, (struct sockaddr*)&addr, addrlen) ||
+	    SOCKET_ERROR == getsockname (listener, (struct sockaddr*)&addr, &addrlen) ||
+	    SOCKET_ERROR == listen (listener, 1))
+	{
+		closesocket (listener);
+		return -1;
+	}
+	s[1] = socket (AF_INET, SOCK_STREAM, 0);
+	if (INVALID_SOCKET == s[1] || SOCKET_ERROR == connect (s[1], (struct sockaddr*)&addr, addrlen))
+	{
+		closesocket (listener);
+		if (INVALID_SOCKET != s[1]) closesocket (s[1]);
+		s[1] = INVALID_SOCKET;
+		return -1;
+	}
+	s[0] = accept (listener, NULL, NULL);
+	closesocket (listener);
+	return s[0] == INVALID_SOCKET ? -1 : 0;
+}
+
+static inline int   pgm_ex_close (pgm_ex_fd_t fd) { return closesocket (fd); }
+static inline int   pgm_ex_write (pgm_ex_fd_t fd, const void* buf, size_t len) { return (int)send (fd, (const char*)buf, (int)len, 0); }
+static inline int   pgm_ex_would_block (void) { return WSAEWOULDBLOCK == WSAGetLastError (); }
+static inline int   pgm_ex_write_stdout (const void* buf, size_t len) { return (int)fwrite (buf, 1, len, stdout); }
+static inline int64_t pgm_ex_monotonic_ms (void)
+{
+	struct timespec ts;
+	clock_gettime (CLOCK_MONOTONIC, &ts);	/* winpthreads */
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+#else
+#	include <poll.h>
+#	include <unistd.h>
+typedef int pgm_ex_fd_t;
+#	define PGM_EX_PATH_SEP	'/'
+#	define PGM_EX_INVALID_FD	(-1)
+#	define PGM_EX_MSG_DONTWAIT	MSG_DONTWAIT
+static inline int   pgm_ex_pipe (pgm_ex_fd_t s[2]) { return pipe (s); }
+static inline int   pgm_ex_close (pgm_ex_fd_t fd) { return close (fd); }
+static inline int   pgm_ex_write (pgm_ex_fd_t fd, const void* buf, size_t len) { return (int)write (fd, buf, len); }
+static inline int   pgm_ex_would_block (void) { return EAGAIN == errno || EWOULDBLOCK == errno; }
+static inline int   pgm_ex_write_stdout (const void* buf, size_t len) { return (int)write (STDOUT_FILENO, buf, len); }
+static inline int64_t pgm_ex_monotonic_ms (void)
+{
+	struct timespec ts;
+	clock_gettime (CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #	define PGM_EX_NORETURN		__attribute__((noreturn))

@@ -37,14 +37,14 @@
 #ifdef __APPLE__
 #	include <pgm/in.h>
 #endif
-#include <pgm/pgm.hh>
+#include <pgm_st/pgm.hh>
 
 
 /* globals */
 
 static int		port = 0;
 static const char*	network = "";
-static bool		use_multicast_loop = FALSE;
+static bool		use_multicast_loop = TRUE;
 static int		udp_encap_port = 0;
 
 static int		max_tpdu = 1500;
@@ -79,7 +79,8 @@ usage (
 	std::cerr << "  -f, --enable-fec TYPE    : Enable FEC with either proactive or ondemand parity" << std::endl;
 	std::cerr << "  -N N                     : Reed-Solomon block size (255)" << std::endl;
 	std::cerr << "  -K K                     : Reed-Solomon group size (8)" << std::endl;
-	std::cerr << "  -l, --enable-loop        : Enable multicast loopback and address sharing" << std::endl;
+	std::cerr << "  -l, --enable-loop        : Enable multicast loopback and address sharing (default)" << std::endl;
+	std::cerr << "      --no-loop            : Disable multicast loopback" << std::endl;
 	std::cerr << "  -i, --list               : List available interfaces" << std::endl;
 	exit (EXIT_SUCCESS);
 }
@@ -103,12 +104,15 @@ main (
 /* parse program arguments */
 	const char* binary_name = strrchr (argv[0], '/');
 
+	enum { OPT_NO_LOOP = 1000 };
+
 	static struct option long_options[] = {
 		{ "network",        required_argument, NULL, 'n' },
 		{ "service",        required_argument, NULL, 's' },
 		{ "port",           required_argument, NULL, 'p' },
 		{ "speed-limit",    required_argument, NULL, 'r' },
 		{ "enable-loop",    no_argument,       NULL, 'l' },
+		{ "no-loop",    no_argument,       NULL, OPT_NO_LOOP },
 		{ "enable-fec",     required_argument, NULL, 'f' },
 		{ "list",           no_argument,       NULL, 'i' },
 		{ "help",           no_argument,       NULL, 'h' },
@@ -128,6 +132,7 @@ main (
 		case 'N':	rs_n = atoi (optarg); break;
 
 		case 'l':	use_multicast_loop = TRUE; break;
+		case OPT_NO_LOOP:	use_multicast_loop = FALSE; break;
 
 		case 'i':
 			cpgm::pgm_if_print_all();

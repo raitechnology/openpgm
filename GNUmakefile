@@ -135,11 +135,13 @@ WIN_DEFS    ?= -DWIN32 \
 #	       -DHAVE_DSO_VISIBILITY 
 ifeq (true,$(mingw))
 defines     := $(WIN_DEFS) -DMINGW
+pgmrecv_defines :=
 sock_lib    := -lws2_32 -lpsapi -lwinmm -liphlpapi
 math_lib    := -lm
 thread_lib  :=
 else
 defines     := $(DEFINES) $(arch_defines)
+pgmrecv_defines := -DCONFIG_HAVE_POLL
 sock_lib    :=
 math_lib    := -lm
 thread_lib  := -pthread -lrt
@@ -229,8 +231,10 @@ all_dirs := $(bind) $(libd) $(objd) $(dependd)
 $(objd)/pgmdump.o: openpgm/pgm/examples/pgmdump.c
 	$(cc) $(cflags) $(includes) $(defines) -c $< -o $@
 
+# CONFIG_HAVE_POLL selects the poll()/self-pipe wait in receiver_thread(), which is
+# POSIX-only; the mingw build uses the WSAEventSelect branch there instead.
 $(objd)/pgmrecv.o: openpgm/pgm/examples/pgmrecv.c
-	$(cc) $(cflags) $(includes) $(defines) -DCONFIG_HAVE_POLL -c $< -o $@
+	$(cc) $(cflags) $(includes) $(defines) $(pgmrecv_defines) -c $< -o $@
 
 $(objd)/pgmtop.o: openpgm/pgm/examples/pgmtop.c
 	$(cc) $(cflags) $(includes) $(defines) -c $< -o $@
@@ -246,6 +250,13 @@ pgmrecv_lnk  := $(libd)/libopenpgm_st.a
 
 pgmtop_objs  := $(objd)/pgmtop.o
 pgmtop_lnk   := $(libd)/libopenpgm_st.a -lncurses -lpanel
+# pgmtop is an ncurses/panel TUI with unguarded POSIX socket calls; there is
+# no Windows build of it, so it is left out of the mingw target set.
+ifeq (true,$(mingw))
+pgmtop_targets :=
+else
+pgmtop_targets := $(objd)/pgmtop.o $(bind)/pgmtop$(exe)
+endif
 
 pgmping_objs := $(objd)/pgmping.o
 pgmping_lnk  := $(libd)/libopenpgm_st.a
@@ -255,7 +266,7 @@ $(bind)/pgmrecv$(exe): $(pgmrecv_objs) $(libd)/libopenpgm_st.a
 $(bind)/pgmtop$(exe): $(pgmtop_objs) $(libd)/libopenpgm_st.a
 $(bind)/pgmping$(exe): $(pgmping_objs) $(libd)/libopenpgm_st.a
 
-all_exes += $(bind)/pgmdump$(exe) $(bind)/pgmrecv$(exe) $(bind)/pgmtop$(exe) $(bind)/pgmping$(exe)
+all_exes += $(bind)/pgmdump$(exe) $(bind)/pgmrecv$(exe) $(bind)/pgmping$(exe) $(filter $(bind)/pgmtop$(exe),$(pgmtop_targets))
 
 # the default targets
 .PHONY: all

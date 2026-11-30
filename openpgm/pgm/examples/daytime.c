@@ -50,7 +50,7 @@
 
 static int		port = 0;
 static const char*	network = "";
-static bool		use_multicast_loop = FALSE;
+static bool		use_multicast_loop = TRUE;
 static int		udp_encap_port = 0;
 
 static int		max_tpdu = 1500;
@@ -104,7 +104,7 @@ usage (
 	fprintf (stderr, "  -N N                     : Reed-Solomon block size (255)\n");
 	fprintf (stderr, "  -K K                     : Reed-Solomon group size (8)\n");
 	fprintf (stderr, "  -P <count>               : Number of pro-active parity packets (h)\n");
-	fprintf (stderr, "  -l, --enable-loop        : Enable multicast loopback and address sharing\n");
+	fprintf (stderr, "  -l, --enable-loop        : Enable multicast loopback and address sharing (default)\n      --no-loop            : Disable multicast loopback\n");
 	fprintf (stderr, "  -i, --list               : List available interfaces\n");
 	exit (EXIT_SUCCESS);
 }
@@ -136,6 +136,8 @@ main (
 	if (NULL == binary_name)	binary_name = argv[0];
 	else				binary_name++;
 
+	enum { OPT_NO_LOOP = 1000 };
+
 	static struct option long_options[] = {
 		{ "network",        required_argument, NULL, 'n' },
 		{ "service",        required_argument, NULL, 's' },
@@ -143,6 +145,7 @@ main (
 		{ "speed-limit",    required_argument, NULL, 'r' },
 		{ "enable-pgmcc",   no_argument,       NULL, 'c' },
 		{ "enable-loop",    no_argument,       NULL, 'l' },
+		{ "no-loop",    no_argument,       NULL, OPT_NO_LOOP },
 		{ "enable-fec",     required_argument, NULL, 'f' },
 		{ "list",           no_argument,       NULL, 'i' },
 		{ "help",           no_argument,       NULL, 'h' },
@@ -180,6 +183,7 @@ main (
 		case 'P':	proactive_packets = atoi (optarg); break;
 
 		case 'l':	use_multicast_loop = TRUE; break;
+	case OPT_NO_LOOP:	use_multicast_loop = FALSE; break;
 
 		case 'i':
 			pgm_if_print_all();

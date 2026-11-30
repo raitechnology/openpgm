@@ -28,7 +28,7 @@
 
 namespace pgm {
 #define restrict
-#include <pgm/pgm.h>
+#include <pgm_st/pgm.h>
 }
 
 namespace ip {

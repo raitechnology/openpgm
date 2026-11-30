@@ -37,6 +37,8 @@
 #include <sys/time.h>
 #include <arpa/inet.h>
 #include <grp.h>
+#include <getopt.h>
+#include <ifaddrs.h>
 #ifdef HAVE_BACKTRACE
 #	include <execinfo.h>
 #endif
@@ -134,6 +136,8 @@ struct pgm_hoststat {
 
 static int g_port = 7500;
 static const char* g_network = "239.192.0.1";
+static struct in_addr g_if_addr = { INADDR_ANY };	/* where the IGMP join goes; ANY = kernel picks */
+static int g_udp_port = 0;				/* 0 = raw PGM (IP proto 113, needs root), else PGM in UDP on this port */
 static struct in_addr g_filter = { 0 };
 
 static int g_raw_sock = -1;
@@ -204,6 +208,8 @@ static void on_snap (void);
 static void on_paint (void);
 
 static void on_io_data (void);
+static void on_io_data_udp (void);
+static void on_io_data_skb (struct pgm_sk_buff_t*, struct sockaddr_in*);
 static void on_io_error (void);
 
 static void on_stdin_data (void);
@@ -240,15 +246,155 @@ on_sigsegv (
 	abort ();
 }
 
+/* the address must be a valid IPv4 address.  A multicast group is joined; a
+ * unicast address (for example 127.0.0.1, as pgmping accepts) is not, and
+ * only the UDP port is bound. */
+static int g_is_multicast = 1;
+
+static int
+check_group (const char* bin)
+{
+	struct in_addr group;
+	if (inet_pton (AF_INET, g_network, &group) != 1) {
+		fprintf (stderr, "%s: invalid address \"%s\"\n", bin, g_network);
+		return FALSE;
+	}
+	g_is_multicast = IN_MULTICAST (ntohl (group.s_addr)) ? 1 : 0;
+	if (!g_is_multicast) {
+		/* a unicast address names the interface, as in pgmping and the library:
+		 * the group falls back to the default 239.192.0.1 (IF_DEFAULT_GROUP) */
+		if (INADDR_ANY == ntohl (g_if_addr.s_addr))
+			g_if_addr = group;
+		g_network = "239.192.0.1";
+		g_is_multicast = 1;
+	}
+	return TRUE;
+}
+
+/* Resolve the local hostname to its first IPv4 address, the same way the
+ * library does for an empty interface entity (pgm_getnodeaddr()). */
+static int
+resolve_hostname (struct in_addr* addr, const char* bin)
+{
+	char hostname[NI_MAXHOST];
+	if (0 != gethostname (hostname, sizeof (hostname))) {
+		fprintf (stderr, "%s: cannot get hostname: %s\n", bin, strerror (errno));
+		return FALSE;
+	}
+	hostname[sizeof (hostname) - 1] = '\0';
+	struct addrinfo hints, *result;
+	memset (&hints, 0, sizeof (hints));
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_DGRAM;
+	if (0 != getaddrinfo (hostname, NULL, &hints, &result)) {
+		fprintf (stderr, "%s: cannot resolve hostname \"%s\"\n", bin, hostname);
+		return FALSE;
+	}
+	int found = FALSE;
+	for (struct addrinfo* ai = result; ai != NULL; ai = ai->ai_next) {
+		if (AF_INET != ai->ai_family || NULL == ai->ai_addr)
+			continue;
+		*addr = ((const struct sockaddr_in*)ai->ai_addr)->sin_addr;
+		found = TRUE;
+		break;
+	}
+	freeaddrinfo (result);
+	if (!found) {
+		fprintf (stderr, "%s: hostname \"%s\" has no IPv4 address\n", bin, hostname);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+/* Split a network spec of GROUP, "DEVICE;GROUP", "IFADDR;GROUP" or ";GROUP".
+ * The device or address is where the IGMP membership report goes; the group
+ * is what is subscribed.  ";GROUP" resolves the local hostname. */
+static int
+parse_network (const char* spec, const char* bin)
+{
+	g_network = spec;
+	g_if_addr.s_addr = htonl (INADDR_ANY);
+	const char* sep = strchr (spec, ';');
+	if (sep != NULL) {
+		size_t iface_len = (size_t)(sep - spec);
+		g_network = sep + 1;
+		if ('\0' == *g_network) {
+			fprintf (stderr, "%s: network spec \"%s\" is missing the group\n", bin, spec);
+			return FALSE;
+		}
+		if (0 == iface_len)
+			return resolve_hostname (&g_if_addr, bin) && check_group (bin);
+		char name[256];
+		if (iface_len >= sizeof(name)) {
+			fprintf (stderr, "%s: interface name too long in \"%s\"\n", bin, spec);
+			return FALSE;
+		}
+		memcpy (name, spec, iface_len);
+		name[iface_len] = '\0';
+		if (inet_pton (AF_INET, name, &g_if_addr) != 1) {
+			struct ifaddrs* ifap;
+			if (0 != getifaddrs (&ifap)) {
+				fprintf (stderr, "%s: cannot enumerate interfaces: %s\n", bin, strerror (errno));
+				return FALSE;
+			}
+			int found = FALSE;
+			for (struct ifaddrs* ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
+				if (NULL == ifa->ifa_addr || AF_INET != ifa->ifa_addr->sa_family)
+					continue;
+				if (0 != strcmp (ifa->ifa_name, name))
+					continue;
+				g_if_addr = ((const struct sockaddr_in*)ifa->ifa_addr)->sin_addr;
+				found = TRUE;
+				break;
+			}
+			freeifaddrs (ifap);
+			if (!found) {
+				fprintf (stderr, "%s: interface \"%s\" has no IPv4 address\n", bin, name);
+				return FALSE;
+			}
+		}
+	}
+	return check_group (bin);
+}
+
+static void
+usage (const char* bin)
+{
+	fprintf (stderr, "Usage: %s [options]\n", bin);
+	fprintf (stderr, "  -n, --network SPEC  : GROUP, \"DEVICE;GROUP\", \"IFADDR;GROUP\" or \";GROUP\"; a lone unicast ADDRESS is the interface, group 239.192.0.1 (default)\n");
+	fprintf (stderr, "  -p, --port PORT     : PGM encapsulated in UDP on PORT (no root needed); default raw PGM, needs root\n");
+	fprintf (stderr, "  -h, --help          : this text\n");
+}
+
 int
 main (
-	PGM_GNUC_UNUSED int	argc,
-	PGM_GNUC_UNUSED char     *argv[]
+	int	argc,
+	char     *argv[]
 	)
 {
 	pgm_error_t* pgm_err = NULL;
 
 	setlocale (LC_ALL, "");
+
+	static const struct option long_opts[] = {
+		{ "network", required_argument, NULL, 'n' },
+		{ "port",    required_argument, NULL, 'p' },
+		{ "help",    no_argument,       NULL, 'h' },
+		{ NULL, 0, NULL, 0 }
+	};
+	int opt;
+	while ((opt = getopt_long (argc, argv, "n:p:h", long_opts, NULL)) != -1) {
+		switch (opt) {
+		case 'n':	if (!parse_network (optarg, argv[0])) return EXIT_FAILURE; break;
+		case 'p':	g_udp_port = atoi (optarg); break;
+		case 'h':	usage (argv[0]); return EXIT_SUCCESS;
+		default:	usage (argv[0]); return EXIT_FAILURE;
+		}
+	}
+	if (g_udp_port < 0 || g_udp_port > 65535) {
+		fprintf (stderr, "%s: invalid port %d\n", argv[0], g_udp_port);
+		return EXIT_FAILURE;
+	}
 
 	pgm_ex_message ("pgmtop");
 
@@ -332,7 +478,7 @@ main (
 				if (fds[sock_idx].revents & (POLLERR | POLLHUP | POLLNVAL))
 					on_io_error ();
 				else if (fds[sock_idx].revents & (POLLIN | POLLPRI))
-					on_io_data ();
+					if (g_udp_port) on_io_data_udp (); else on_io_data ();
 			}
 
 			if (stdin_idx >= 0 && (fds[stdin_idx].revents & (POLLIN | POLLPRI)))
@@ -753,7 +899,7 @@ on_startup (void)
 
 /* open socket for snooping */
 	puts ("opening raw socket.");
-	int sock = socket (PF_INET, SOCK_RAW, ipproto_pgm);
+	int sock = g_udp_port ? socket (PF_INET, SOCK_DGRAM, 0) : socket (PF_INET, SOCK_RAW, ipproto_pgm);
 	if (sock < 0) {
 		int _e = errno;
 		puts ("on_startup() failed");
@@ -773,9 +919,25 @@ on_startup (void)
 	}
 
 	char _t = 1;
-	e = setsockopt (sock, IPPROTO_IP, IP_HDRINCL, &_t, sizeof(_t));
+	if (g_udp_port) {
+/* share the port with real senders and receivers, the same as the PGM
+ * library's own UDP sockets.  On Linux SO_REUSEADDR alone does not allow
+ * that for UDP, so SO_REUSEPORT is needed too. */
+		const int reuse = 1;
+#ifdef SO_REUSEPORT
+		(void) setsockopt (sock, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
+#endif
+		e = setsockopt (sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+#ifdef IP_MULTICAST_ALL
+		/* only deliver datagrams for groups this socket joined */
+		const int ip_mcast_all = 0;
+		(void) setsockopt (sock, IPPROTO_IP, IP_MULTICAST_ALL, &ip_mcast_all, sizeof(ip_mcast_all));
+#endif
+	} 
+	else
+		e = setsockopt (sock, IPPROTO_IP, IP_HDRINCL, &_t, sizeof(_t));
 	if (e < 0) {
-		printw ("on_startup() failed\n");
+		perror (g_udp_port ? "on_startup() SO_REUSEADDR" : "on_startup() IP_HDRINCL");
 		close (sock);
 		return FALSE;
 	}
@@ -797,10 +959,11 @@ on_startup (void)
 	memset (&addr, 0, sizeof(addr));
 	addr.sin_family = AF_INET;
 	addr.sin_addr.s_addr = htonl(INADDR_ANY);
+	addr.sin_port = htons ((uint16_t)g_udp_port);	/* 0 for the raw socket */
 
 	e = bind (sock, (struct sockaddr*)&addr, sizeof(addr));
 	if (e < 0) {
-		printw ("on_startup() failed\n");
+		perror ("on_startup() bind");
 		close (sock);
 		return FALSE;
 	}
@@ -808,13 +971,18 @@ on_startup (void)
 /* multicast */
 	struct ip_mreq mreq;
 	memset (&mreq, 0, sizeof(mreq));
-	mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+	mreq.imr_interface = g_if_addr;
 	printf ("listening on interface %s.\n", inet_ntoa(mreq.imr_interface));
 	mreq.imr_multiaddr.s_addr = inet_addr(g_network);
-	printf ("subscription on multicast address %s.\n", inet_ntoa(mreq.imr_multiaddr));
-	e = setsockopt (sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
+	if (!g_is_multicast) {
+		printf ("%s is a unicast address, no group joined.\n", g_network);
+		e = 0;
+	} else {
+		printf ("subscription on multicast address %s.\n", inet_ntoa(mreq.imr_multiaddr));
+		e = setsockopt (sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
+	}
 	if (e < 0) {
-		printw ("on_startup() failed\n");
+		perror ("on_startup() IP_ADD_MEMBERSHIP");
 		close (sock);
 		return FALSE;
 	}
@@ -911,13 +1079,53 @@ net_insert (
 static void
 on_io_data (void)
 {
-	struct timeval now;
 	struct pgm_sk_buff_t* skb = pgm_alloc_skb (4096);
-	struct sockaddr_storage src, dst;
-	struct sockaddr_in* sin = (struct sockaddr_in*)&src;
+	struct sockaddr_in src;
 	socklen_t src_addr_len = sizeof(src);
 
 	skb->len = recvfrom(g_raw_sock, skb->head, 4096, MSG_DONTWAIT, (struct sockaddr*)&src, &src_addr_len);
+	on_io_data_skb (skb, &src);
+}
+
+#define PGMTOP_IPHDR	20
+
+/* A UDP datagram has no IP header; pgm_parse_raw() wants one, so put a minimal
+ * header with a valid checksum in front of the payload. */
+static void
+on_io_data_udp (void)
+{
+	struct pgm_sk_buff_t* skb = pgm_alloc_skb (4096);
+	unsigned char payload[4096 - PGMTOP_IPHDR];
+	struct sockaddr_in addr;
+	socklen_t addr_len = sizeof(addr);
+	const int len = (int)recvfrom (g_raw_sock, (char*)payload, sizeof(payload), MSG_DONTWAIT, (struct sockaddr*)&addr, &addr_len);
+	if (len <= 0) { pgm_free_skb (skb); return; }
+	unsigned char* h = (unsigned char*)skb->head;
+	memset (h, 0, PGMTOP_IPHDR);
+	memcpy (h + PGMTOP_IPHDR, payload, (size_t)len);
+	h[0] = 0x45;
+	h[2] = (unsigned char)((len + PGMTOP_IPHDR) >> 8);
+	h[3] = (unsigned char)(len + PGMTOP_IPHDR);
+	h[8] = 1;
+	h[9] = IPPROTO_PGM;
+	memcpy (h + 12, &addr.sin_addr, 4);
+	const struct in_addr dstaddr = { inet_addr (g_network) };
+	memcpy (h + 16, &dstaddr, 4);
+	const uint16_t sum = pgm_inet_checksum (h, (uint16_t)(len + PGMTOP_IPHDR), 0);
+	memcpy (h + 10, &sum, 2);
+	skb->len = (uint16_t)(len + PGMTOP_IPHDR);
+	on_io_data_skb (skb, &addr);
+}
+
+/* parse and account one packet that starts with an IPv4 header */
+static void
+on_io_data_skb (
+	struct pgm_sk_buff_t*	skb,
+	struct sockaddr_in*	sin
+	)
+{
+	struct timeval now;
+	struct sockaddr_storage dst;
 
 	gettimeofday (&now, NULL);
 	g_packets++;

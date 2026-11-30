@@ -22,7 +22,6 @@
 #include <assert.h>
 #include <errno.h>
 #include <locale.h>
-#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -49,6 +48,7 @@
 #	include "getopt.h"
 #endif
 #include <pgm_st/pgm.h>
+#include <pgm_st/zinttypes.h>	/* PRIzu: %%zu is not in the mingw printf */
 #ifdef CONFIG_WITH_HTTP
 #	include <pgm/http.h>
 #endif
@@ -75,7 +75,7 @@
 static int		g_port = 0;
 static const char*	g_network = "";
 static const char*	g_source = "";
-static int		g_multicast_loop = FALSE;
+static int		g_multicast_loop = TRUE;
 static int		g_udp_encap_port = 0;
 
 static int		g_max_tpdu = 1500;
@@ -119,7 +119,7 @@ usage (
 	fprintf (stderr, "  -n, --network NETWORK    : Multicast group or unicast IP address\n");
 	fprintf (stderr, "  -s, --service PORT       : IP port\n");
 	fprintf (stderr, "  -p, --port PORT          : Encapsulate PGM in UDP on IP port\n");
-	fprintf (stderr, "  -l, --enable-loop        : Enable multicast loopback and address sharing\n");
+	fprintf (stderr, "  -l, --enable-loop        : Enable multicast loopback and address sharing (default)\n      --no-loop            : Disable multicast loopback\n");
 #ifdef CONFIG_WITH_HTTP
 	fprintf (stderr, "  -H, --enable-http        : Enable HTTP administrative interface\n");
 #endif
@@ -180,11 +180,14 @@ main (
 /* parse program arguments */
 	const char* binary_name = strrchr (argv[0], '/');
 
+	enum { OPT_NO_LOOP = 1000 };
+
 	static struct option long_options[] = {
 		{ "network",        required_argument, NULL, 'n' },
 		{ "service",        required_argument, NULL, 's' },
 		{ "port",           required_argument, NULL, 'p' },
 		{ "enable-loop",    no_argument,       NULL, 'l' },
+		{ "no-loop",    no_argument,       NULL, OPT_NO_LOOP },
 #ifdef CONFIG_WITH_HTTP
 		{ "enable-http",    no_argument,       NULL, 'H' },
 #endif
@@ -213,6 +216,7 @@ main (
 		case 'p':	g_udp_encap_port = atoi (optarg); break;
 
 		case 'l':	g_multicast_loop = TRUE; break;
+	case OPT_NO_LOOP:	g_multicast_loop = FALSE; break;
 #ifdef CONFIG_WITH_HTTP
 		case 'H':	enable_http = TRUE; break;
 #endif
@@ -314,8 +318,8 @@ main (
 			if (fds[0].revents & POLLIN)
 				break;		/* quit requested */
 #else
-			DWORD timeout = (DWORD)(next_mark - monotonic_ms ());
-			if ((int64_t)timeout < 0) timeout = 0;
+			const int64_t remaining = next_mark - monotonic_ms ();
+			DWORD timeout = remaining > 0 ? (DWORD)remaining : 0;
 			const DWORD rc = WaitForSingleObject (g_quit_event, timeout);
 			if (monotonic_ms () >= next_mark) {
 				on_mark ();
@@ -570,7 +574,9 @@ receiver_thread (
 {
 	pgm_sock_t* rx_sock = (pgm_sock_t*)data;
 	const long iov_len = 20;
+#ifdef CONFIG_HAVE_EPOLL
 	const long ev_len  = 1;
+#endif
 	struct pgm_msgv_t msgv[iov_len];
 
 #ifdef CONFIG_HAVE_EPOLL
@@ -665,7 +671,7 @@ block:
 			pgm_select_info (rx_sock, &readfds, NULL, &n_fds);
 			select (n_fds, &readfds, NULL, NULL, PGM_IO_STATUS_RATE_LIMITED == status ? &tv : NULL);
 #else /* _WIN32 */
-			dwTimeout = PGM_IO_STATUS_WOULD_BLOCK == status ? WSA_INFINITE : ((tv.tv_sec * 1000) + (tv.tv_usec / 1000));
+			dwTimeout = PGM_IO_STATUS_WOULD_BLOCK == status ? WSA_INFINITE : (DWORD)((tv.tv_sec * 1000) + (tv.tv_usec / 1000));
 			dwEvents = WSAWaitForMultipleEvents (cEvents, waitEvents, FALSE, dwTimeout, FALSE);
 			switch (dwEvents) {
 			case WSA_WAIT_EVENT_0+1: WSAResetEvent (waitEvents[1]); break;
@@ -719,11 +725,11 @@ on_msgv (
 		buf[buflen] = '\0';
 		pgm_tsi_print_r (&pskb->tsi, tsi, sizeof(tsi));
 		if (msgv[i].msgv_len > 1)
-			pgm_ex_message ("\t%u: \"%s\" ... (%zu bytes from %s)",
-				   i, buf, apdu_len, tsi);
+			pgm_ex_message ("\t%u: \"%s\" ... (%" PRIzu " bytes from %s)",
+				   i, buf, (unsigned long)apdu_len, tsi);
 		else
-			pgm_ex_message ("\t%u: \"%s\" (%zu bytes from %s)",
-				   i, buf, apdu_len, tsi);
+			pgm_ex_message ("\t%u: \"%s\" (%" PRIzu " bytes from %s)",
+				   i, buf, (unsigned long)apdu_len, tsi);
 		i++;
 		len -= apdu_len;
         } while (len);

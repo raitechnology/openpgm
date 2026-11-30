@@ -33,14 +33,12 @@
 
 #include <errno.h>
 #include <locale.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include "pgm_compat.h"
 #if !defined(_WIN32)
 #	include <netdb.h>
 #	include <unistd.h>
@@ -53,6 +51,7 @@
 #	include "getopt.h"
 #endif
 #include <pgm_st/pgm.h>
+#include "pgm_compat.h"
 
 
 /* ---- wire payload: fixed-size, serialized with memcpy (not a raw struct
@@ -99,25 +98,40 @@ unpack_msg (
 
 static int		g_port = 0;
 static const char*	g_network = "";
-static int		g_multicast_loop = FALSE;
+static int		g_multicast_loop = TRUE;
 static int		g_udp_encap_port = 0;
 
 static int		g_max_tpdu = 1500;
 static int		g_sqns = 100;
 
 static int		g_is_ping = -1;		/* -1 unset, 0 pong, 1 ping */
-static long		g_interval_ms = 1000;
+static int64_t		g_interval_ns = 1000000000LL;	/* -i takes fractional ms */
 static long		g_count = -1;		/* -1 = infinite */
 static int		g_timeout_ms = 2000;	/* ping: max wait per reply */
+static int		g_verbose = 0;		/* pong: log every request (slow on a Windows console) */
+static uint32_t		g_cur_seq = 0;		/* ping: seq of the request in flight */
+static int64_t		g_cur_t0_ns = 0;	/* ping: send time of that request */
+static int		g_cur_answered = 1;	/* ping: 1 once its reply has been counted */
+static long		g_gap_replies = 0;	/* replies read during the sleep gap */
+static long		g_gap_credited = 0;	/* replies the sleep gap picked up and counted */
+static long		g_total_recv = 0;	/* every reply counted, whichever loop saw it */
+static int64_t		g_win_start_ns = 0;	/* ping: current 1 s summary window */
+static long		g_win_sent = 0, g_win_recv = 0;
+static double		g_win_sum_ms = 0, g_win_min_ms = 0, g_win_max_ms = 0;
 
 static pgm_sock_t*	g_sock = NULL;
-static int		g_quit_pipe[2] = { -1, -1 };
+static pgm_ex_fd_t		g_quit_pipe[2] = { PGM_EX_INVALID_FD, PGM_EX_INVALID_FD };
 static volatile sig_atomic_t g_quit = 0;
+static int		g_trace = 0;		/* PGMPING_TRACE=1: log recv/wait steps to stderr */
 
 static void on_signal (int);
 static int  create_socket (void);
 static void close_socket (void);
 static int  wait_io_ready (int);
+static int  sleep_interval (int64_t);
+static void win_flush (void);
+static void count_reply (double);
+static void win_tick (void);
 static int  do_send (const void*, size_t);
 static int  try_recv (int, char*, uint32_t*, int64_t*, int64_t*, struct pgm_sockaddr_t*);
 static int  run_ping (void);
@@ -133,12 +147,13 @@ usage (
 	fprintf (stderr, "  -n, --network NETWORK    : Multicast group or unicast IP address\n");
 	fprintf (stderr, "  -s, --service PORT       : IP port\n");
 	fprintf (stderr, "  -p, --port PORT          : Encapsulate PGM in UDP on IP port\n");
-	fprintf (stderr, "  -l, --enable-loop        : Enable multicast loopback and address sharing\n");
+	fprintf (stderr, "  -l, --enable-loop        : Enable multicast loopback and address sharing (default)\n      --no-loop            : Disable multicast loopback\n");
 	fprintf (stderr, "      --ping               : Act as the ping initiator\n");
 	fprintf (stderr, "      --pong               : Act as the pong responder\n");
 	fprintf (stderr, "  -c, --count N            : Stop after N pings (ping only; default infinite)\n");
-	fprintf (stderr, "  -i, --interval MS        : Milliseconds between pings (default 1000)\n");
+	fprintf (stderr, "  -i, --interval MS        : Milliseconds between pings, fractions allowed (default 1000; under 1 spins a core)\n");
 	fprintf (stderr, "  -W, --timeout MS         : Milliseconds to wait for a reply (default 2000)\n");
+	fprintf (stderr, "  -v, --verbose            : Pong: log every request (a console write can stall the pong and lose pings)\n");
 	exit (EXIT_SUCCESS);
 }
 
@@ -160,40 +175,53 @@ main (
 
 	setlocale (LC_ALL, "");
 
+/* a redirected or piped stdout is full-buffered and holds every line until
+ * exit.  _IOLBF is not enough: the Windows C runtime treats it as full
+ * buffering, so use _IONBF (output is a few short lines per second) */
+	setvbuf (stdout, NULL, _IONBF, 0);
+	{
+		const char* t = getenv ("PGMPING_TRACE");
+		g_trace = (t && *t && 0 != strcmp (t, "0"));	/* unset, empty or "0" = off */
+	}
+
 	if (!pgm_init (&pgm_err)) {
 		pgm_ex_error ("Unable to start PGM engine: %s", pgm_err->message);
 	}
 
-	const char* binary_name = strrchr (argv[0], '/');
+	const char* binary_name = strrchr (argv[0], PGM_EX_PATH_SEP);
 
-	enum { OPT_PING = 1000, OPT_PONG };
+	enum { OPT_PING = 1000, OPT_PONG, OPT_NO_LOOP };
 	static struct option long_options[] = {
 		{ "network",     required_argument, NULL, 'n' },
 		{ "service",     required_argument, NULL, 's' },
 		{ "port",        required_argument, NULL, 'p' },
 		{ "enable-loop", no_argument,       NULL, 'l' },
+		{ "no-loop",       no_argument,       NULL, OPT_NO_LOOP },
 		{ "ping",        no_argument,       NULL, OPT_PING },
 		{ "pong",        no_argument,       NULL, OPT_PONG },
 		{ "count",       required_argument, NULL, 'c' },
 		{ "interval",    required_argument, NULL, 'i' },
 		{ "timeout",     required_argument, NULL, 'W' },
+		{ "verbose",     no_argument,       NULL, 'v' },
 		{ "help",        no_argument,       NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
 	};
 
 	int c;
-	while ((c = getopt_long (argc, argv, "n:s:p:lc:i:W:h", long_options, NULL)) != -1)
+	while ((c = getopt_long (argc, argv, "n:s:p:lc:i:W:vh", long_options, NULL)) != -1)
 	{
 		switch (c) {
 		case 'n':	g_network = optarg; break;
 		case 's':	g_port = atoi (optarg); break;
 		case 'p':	g_udp_encap_port = atoi (optarg); break;
 		case 'l':	g_multicast_loop = TRUE; break;
+	case OPT_NO_LOOP:	g_multicast_loop = FALSE; break;
 		case OPT_PING:	g_is_ping = 1; break;
 		case OPT_PONG:	g_is_ping = 0; break;
 		case 'c':	g_count = atol (optarg); break;
-		case 'i':	g_interval_ms = atol (optarg); break;
+		case 'i':	g_interval_ns = (int64_t)(atof (optarg) * 1e6); if (g_interval_ns < 0) g_interval_ns = 0; break;
 		case 'W':	g_timeout_ms = atoi (optarg); break;
+		case 'v':	g_verbose = 1; break;
 
 		case 'h':
 		case '?': usage (binary_name);
@@ -217,7 +245,7 @@ main (
 #ifdef SIGPIPE
 	signal (SIGPIPE, SIG_IGN);
 #endif
-	if (pipe (g_quit_pipe) < 0) {
+	if (pgm_ex_pipe (g_quit_pipe) < 0) {
 		pgm_ex_error ("pipe() failed: %s", strerror (errno));
 	}
 	signal (SIGINT,  on_signal);
@@ -225,8 +253,8 @@ main (
 
 	if (!create_socket ()) {
 		close_socket ();
-		close (g_quit_pipe[0]);
-		close (g_quit_pipe[1]);
+		pgm_ex_close (g_quit_pipe[0]);
+		pgm_ex_close (g_quit_pipe[1]);
 		pgm_shutdown ();
 		return EXIT_FAILURE;
 	}
@@ -238,8 +266,8 @@ main (
 	const int ok = g_is_ping ? run_ping () : run_pong ();
 
 	close_socket ();
-	close (g_quit_pipe[0]);
-	close (g_quit_pipe[1]);
+	pgm_ex_close (g_quit_pipe[0]);
+	pgm_ex_close (g_quit_pipe[1]);
 	pgm_shutdown ();
 	return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
@@ -253,7 +281,7 @@ on_signal (
 	(void)signum;
 	g_quit = 1;
 	const char one = 1;
-	ssize_t ignored = write (g_quit_pipe[1], &one, sizeof (one));
+	ssize_t ignored = pgm_ex_write (g_quit_pipe[1], &one, sizeof (one));
 	(void)ignored;
 }
 
@@ -424,9 +452,15 @@ wait_io_ready (
 	)
 {
 	struct pollfd	pgm_fds[5];
+#ifdef _WIN32
+	/* Windows exposes the same thing as pgm_wsapoll_info() (Vista+), with
+	 * a ULONG fd count; struct pollfd is WSAPOLLFD there. */
+	ULONG		n_fds = 5;
+	if (pgm_wsapoll_info (g_sock, pgm_fds, &n_fds, POLLIN) < 1) {
+#else
 	int		n_fds = 5;
-
 	if (pgm_poll_info (g_sock, pgm_fds, &n_fds, POLLIN) < 1) {
+#endif
 		pgm_ex_warning ("pgm_poll_info() failed");
 		return -1;
 	}
@@ -501,6 +535,48 @@ do_send (
 	}
 }
 
+/* Wait out the --interval between pings.  This must NOT be try_recv(): that
+ * function shortens its wait to the library's next internal timer
+ * (PGM_TIME_REMAIN) so a receive loop wakes promptly to service it -- which
+ * turned any interval into "time until the next heartbeat SPM / NAK timer"
+ * (tens of ms).  Here the deadline is fixed: library timers are still
+ * serviced by draining with a zero budget whenever the poll wakes, but the
+ * only early exit is quit.  Returns 0 when the interval elapsed, -1 on quit. */
+static
+int
+sleep_interval (
+	int64_t	ns
+	)
+{
+	if (ns <= 0)
+		return 0;
+	const int64_t deadline = monotonic_ns () + ns;
+	for (;;) {
+		const int64_t remain_ns = deadline - monotonic_ns ();
+		if (remain_ns <= 0 || g_quit)
+			return 0;
+		/* drain one pending event / service library timers, without waiting */
+		char kind; uint32_t rseq; int64_t rsec, rnsec; struct pgm_sockaddr_t from;
+		if (1 == try_recv (0, &kind, &rseq, &rsec, &rnsec, &from) && PGMPING_KIND_REPLY == kind) {
+			g_gap_replies++;
+			if (rseq == g_cur_seq && !g_cur_answered) {
+				/* the reply the ping stopped waiting for: count it */
+				count_reply ((monotonic_ns () - g_cur_t0_ns) / 1e6);
+				g_cur_answered = 1;
+				g_gap_credited++;
+			}
+			if (g_trace)
+				fprintf (stderr, "gap-reply seq=%u current=%u age_ms=%.3f\n", rseq, g_cur_seq,
+					(monotonic_ns () - ((int64_t)rsec * 1000000000LL + rnsec)) / 1e6);
+		}
+		/* poll() takes whole ms: under 1 ms keep draining (spins a core) */
+		if (remain_ns < 1000000LL)
+			continue;
+		if (wait_io_ready ((int)(remain_ns / 1000000LL)) < 0)
+			return -1;
+	}
+}
+
 /* Try to receive one PGMPING_MSG_LEN message within timeout_ms (or block
  * if negative), retrying through WOULD_BLOCK/RATE_LIMITED/TIMER_PENDING.
  * Returns 1 with *out_* filled on success, 0 on timeout, -1 on quit. */
@@ -524,6 +600,10 @@ try_recv (
 		pgm_error_t*	pgm_err = NULL;
 
 		const int status = pgm_recvfrom (g_sock, rbuf, sizeof(rbuf), 0, &len, out_from, &fromlen, &pgm_err);
+		if (g_trace)
+			fprintf (stderr, "trace %lld.%03lld recvfrom status=%d len=%lu\n",
+				(long long)(monotonic_ns () / 1000000000LL), (long long)((monotonic_ns () / 1000000LL) % 1000LL),
+				status, (unsigned long)len);
 		if (PGM_IO_STATUS_NORMAL == status) {
 			if (len == PGMPING_MSG_LEN) {
 				unpack_msg (rbuf, out_kind, out_seq, out_sec, out_nsec);
@@ -549,6 +629,10 @@ try_recv (
 		}
 
 		const int rdy = wait_io_ready (wait_ms);
+		if (g_trace)
+			fprintf (stderr, "trace %lld.%03lld wait_ms=%d ready=%d\n",
+				(long long)(monotonic_ns () / 1000000000LL), (long long)((monotonic_ns () / 1000000LL) % 1000LL),
+				wait_ms, rdy);
 		if (rdy < 0)
 			return -1;
 		if (0 == rdy && deadline >= 0)
@@ -557,24 +641,72 @@ try_recv (
 	}
 }
 
+/* A console write can stall for milliseconds, and the ping loop is also the
+ * receive loop, so do not print per ping.  Count in a 1 s window and print one
+ * summary line per window: sent, received, loss and rtt min/avg/max. */
+static
+void
+win_flush (void)
+{
+	if (g_win_sent) {
+		const long lost = g_win_sent - g_win_recv;
+		if (g_win_recv)
+			printf ("sent=%ld recv=%ld lost=%ld (%.1f%%) rtt ms min/avg/max = %.3f/%.3f/%.3f\n",
+				g_win_sent, g_win_recv, lost, 100.0 * lost / g_win_sent,
+				g_win_min_ms, g_win_sum_ms / g_win_recv, g_win_max_ms);
+		else
+			printf ("sent=%ld recv=0 lost=%ld (100.0%%)\n", g_win_sent, lost);
+		fflush (stdout);
+	}
+	g_win_sent = g_win_recv = 0;
+	g_win_sum_ms = g_win_min_ms = g_win_max_ms = 0;
+	g_win_start_ns = monotonic_ns ();
+}
+
+static
+void
+count_reply (
+	double	rtt_ms
+	)
+{
+	if (0 == g_win_recv || rtt_ms < g_win_min_ms) g_win_min_ms = rtt_ms;
+	if (rtt_ms > g_win_max_ms) g_win_max_ms = rtt_ms;
+	g_win_sum_ms += rtt_ms;
+	g_win_recv++;
+	g_total_recv++;
+}
+
+static
+void
+win_tick (void)
+{
+	if (monotonic_ns () - g_win_start_ns >= 1000000000LL)
+		win_flush ();
+}
+
 static
 int
 run_ping (void)
 {
 	unsigned char	buf[PGMPING_MSG_LEN];
 	uint32_t	seq = 0;
-	long		sent = 0, recvd = 0;
+	long		sent = 0, send_failed = 0;
 
+	g_win_start_ns = monotonic_ns ();
 	pgm_ex_message ("PING %s (service port %d).", g_network, g_port);
 
 	while (!g_quit && (g_count < 0 || sent < g_count)) {
 		seq++;
+		g_cur_seq = seq;
+		g_cur_answered = 0;
 		const int64_t t0 = monotonic_ns ();
+		g_cur_t0_ns = t0;
 		pack_msg (buf, PGMPING_KIND_REQUEST, seq, t0 / 1000000000LL, t0 % 1000000000LL);
 
-		sent++;
+		sent++; g_win_sent++;
 		if (!do_send (buf, sizeof(buf))) {
 			if (g_quit) break;
+			send_failed++;
 			pgm_ex_warning ("seq=%u send failed", seq);
 			goto wait_next;
 		}
@@ -583,7 +715,6 @@ run_ping (void)
 			const int64_t	elapsed_ms = (monotonic_ns () - t0) / 1000000LL;
 			const int	remaining = g_timeout_ms - (int)elapsed_ms;
 			if (remaining <= 0) {
-				printf ("seq=%u timeout\n", seq);
 				break;
 			}
 
@@ -591,30 +722,29 @@ run_ping (void)
 			struct pgm_sockaddr_t from;
 			const int rc = try_recv (remaining, &kind, &rseq, &rsec, &rnsec, &from);
 			if (rc < 0) goto out;
-			if (0 == rc) { printf ("seq=%u timeout\n", seq); break; }
+			if (0 == rc) break;
 			if (PGMPING_KIND_REPLY != kind || rseq != seq)
 				continue; /* not our reply; keep waiting out the budget */
 
-			const int64_t	rtt_ns = monotonic_ns () - t0;
-			char		tsi[PGM_TSISTRLEN];
-			pgm_tsi_print_r (&from.sa_addr, tsi, sizeof(tsi));
-			printf ("seq=%u time=%.3f ms from %s\n", seq, rtt_ns / 1e6, tsi);
-			recvd++;
+			count_reply ((monotonic_ns () - t0) / 1e6);
+			g_cur_answered = 1;
 			break;
 		}
 wait_next:
+		win_tick ();
 		if (g_quit)
 			break;
 		if (g_count >= 0 && sent >= g_count)
 			break;
-		/* sleep the interval, but wake early on quit; any stray late
-		 * reply that arrives during the gap is simply ignored */
-		char kind; uint32_t rseq; int64_t rsec, rnsec; struct pgm_sockaddr_t from;
-		(void) try_recv ((int)g_interval_ms, &kind, &rseq, &rsec, &rnsec, &from);
+		/* sleep the interval; wakes early only on quit.  A reply that lands
+		 * during the gap for the ping in flight is counted there. */
+		if (sleep_interval (g_interval_ns) < 0)
+			break;
 	}
 out:
+	win_flush ();
 	printf ("--- %s ping statistics ---\n", g_network);
-	printf ("%ld transmitted, %ld received\n", sent, recvd);
+	printf ("%ld transmitted, %ld received, %ld send failures, %ld picked up in the sleep gap\n", sent, g_total_recv, send_failed, g_gap_credited);
 	return TRUE;
 }
 
@@ -622,6 +752,7 @@ static
 int
 run_pong (void)
 {
+	long nreq = 0, nrep = 0, nfail = 0;
 	pgm_ex_message ("pong: waiting for pings on %s.", g_network);
 
 	for (;;) {
@@ -632,17 +763,25 @@ run_pong (void)
 		if (0 == rc) continue;
 		if (PGMPING_KIND_REQUEST != kind) continue;
 
-		char tsi[PGM_TSISTRLEN];
-		pgm_tsi_print_r (&from.sa_addr, tsi, sizeof(tsi));
-		pgm_ex_message ("seq=%u request from %s", seq, tsi);
+		nreq++;
+		if (g_verbose) {
+			char tsi[PGM_TSISTRLEN];
+			pgm_tsi_print_r (&from.sa_addr, tsi, sizeof(tsi));
+			pgm_ex_message ("seq=%u request from %s", seq, tsi);
+		}
 
 		unsigned char obuf[PGMPING_MSG_LEN];
 		pack_msg (obuf, PGMPING_KIND_REPLY, seq, sec, nsec);
-		if (!do_send (obuf, sizeof(obuf)) && !g_quit)
-			pgm_ex_warning ("seq=%u reply send failed", seq);
+		if (!do_send (obuf, sizeof(obuf))) {
+			if (!g_quit) {
+				nfail++;
+				pgm_ex_warning ("seq=%u reply send failed", seq);
+			}
+		} else
+			nrep++;
 	}
 
-	pgm_ex_message ("pong: shutting down.");
+	pgm_ex_message ("pong: shutting down after %ld requests, %ld replies sent, %ld reply send failures.", nreq, nrep, nfail);
 	return TRUE;
 }
 

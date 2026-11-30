@@ -36,7 +36,7 @@
 
 namespace cpgm {
 #define restrict
-#include <pgm/pgm.h>
+#include <pgm_st/pgm.h>
 }
 
 template <typename Protocol>

@@ -28,7 +28,7 @@ struct async_event_t;
 #ifdef __APPLE__
 #	include <pgm/in.h>
 #endif
-#include <pgm/pgm.h>
+#include <pgm_st/pgm.h>
 
 #ifdef  __cplusplus
 extern "C" {

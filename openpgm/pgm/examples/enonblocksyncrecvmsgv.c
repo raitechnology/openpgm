@@ -53,7 +53,7 @@
 
 static int		g_port = 0;
 static const char*	g_network = "";
-static int		g_multicast_loop = FALSE;
+static int		g_multicast_loop = TRUE;
 static int		g_udp_encap_port = 0;
 
 static int		g_max_tpdu = 1500;
@@ -78,7 +78,7 @@ usage (
 	fprintf (stderr, "  -n, --network NETWORK    : Multicast group or unicast IP address\n");
 	fprintf (stderr, "  -s, --service PORT       : IP port\n");
 	fprintf (stderr, "  -p, --port PORT          : Encapsulate PGM in UDP on IP port\n");
-	fprintf (stderr, "  -l, --enable-loop        : Enable multicast loopback and address sharing\n");
+	fprintf (stderr, "  -l, --enable-loop        : Enable multicast loopback and address sharing (default)\n      --no-loop            : Disable multicast loopback\n");
 	exit (EXIT_SUCCESS);
 }
 
@@ -104,11 +104,14 @@ main (
 /* parse program arguments */
 	const char* binary_name = strrchr (argv[0], '/');
 
+	enum { OPT_NO_LOOP = 1000 };
+
 	static struct option long_options[] = {
 		{ "network",        required_argument, NULL, 'n' },
 		{ "service",        required_argument, NULL, 's' },
 		{ "port",           required_argument, NULL, 'p' },
 		{ "enable-loop",    no_argument,       NULL, 'l' },
+		{ "no-loop",    no_argument,       NULL, OPT_NO_LOOP },
 		{ "help",           no_argument,       NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
 	};
@@ -121,6 +124,7 @@ main (
 		case 's':	g_port = atoi (optarg); break;
 		case 'p':	g_udp_encap_port = atoi (optarg); break;
 		case 'l':	g_multicast_loop = TRUE; break;
+	case OPT_NO_LOOP:	g_multicast_loop = FALSE; break;
 
 		case 'h':
 		case '?': usage (binary_name);

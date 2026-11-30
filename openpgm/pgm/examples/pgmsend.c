@@ -52,7 +52,7 @@
 
 static int		g_port = 0;
 static const char*	g_network = "";
-static int		g_multicast_loop = FALSE;
+static int		g_multicast_loop = TRUE;
 static int		g_udp_encap_port = 0;
 
 static int		g_max_tpdu = 1500;
@@ -80,7 +80,7 @@ usage (const char* bin)
 	fprintf (stderr, "  -f, --enable-fec TYPE    : Enable FEC: proactive, ondemand, or both\n");
 	fprintf (stderr, "  -N N                     : Reed-Solomon block size (255)\n");
 	fprintf (stderr, "  -K K                     : Reed-Solomon group size (8)\n");
-	fprintf (stderr, "  -l, --enable-loop        : Enable multicast loopback and address sharing\n");
+	fprintf (stderr, "  -l, --enable-loop        : Enable multicast loopback and address sharing (default)\n      --no-loop            : Disable multicast loopback\n");
 	fprintf (stderr, "  -i, --list               : List available interfaces\n");
 	exit (EXIT_SUCCESS);
 }
@@ -108,12 +108,15 @@ main (
 /* parse program arguments */
 	const char* binary_name = strrchr (argv[0], '/');
 
+	enum { OPT_NO_LOOP = 1000 };
+
 	static struct option long_options[] = {
 		{ "network",        required_argument, NULL, 'n' },
 		{ "service",        required_argument, NULL, 's' },
 		{ "port",           required_argument, NULL, 'p' },
 		{ "speed-limit",    required_argument, NULL, 'r' },
 		{ "enable-loop",    no_argument,       NULL, 'l' },
+		{ "no-loop",    no_argument,       NULL, OPT_NO_LOOP },
 		{ "enable-fec",     required_argument, NULL, 'f' },
 		{ "list",           no_argument,       NULL, 'i' },
 		{ "help",           no_argument,       NULL, 'h' },
@@ -134,6 +137,7 @@ main (
 		case 'N':	g_n = atoi (optarg); break;
 
 		case 'l':	g_multicast_loop = TRUE; break;
+	case OPT_NO_LOOP:	g_multicast_loop = FALSE; break;
 
 		case 'i':
 			pgm_if_print_all();
