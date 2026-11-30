@@ -1061,9 +1061,18 @@ pgm_sockaddr_multicast_if (
  * NB: 24-bit interface index size cf. 8-bit of ip_mreq.
  *
  * Stevens: "IP_MULTICAST_IF has datatype struct in_addr{}."
+ *
+ * The address passed in is the send address, which callers fill with the
+ * multicast group, not an interface address.  Linux ignores an invalid
+ * value and falls back to the routing table; Windows does not, and keeps
+ * sending on the default interface.  So the interface index is resolved
+ * to its real address first, the same way the join does, and that is
+ * what the option is given.
  */
 		struct sockaddr_in s4;
-		memcpy (&s4, address, sizeof(struct sockaddr_in));
+		if (!pgm_if_indextoaddr (ifindex, AF_INET, 0, (struct sockaddr*)&s4, NULL)) {
+			memcpy (&s4, address, sizeof(struct sockaddr_in));
+		}
 		retval = setsockopt (s, IPPROTO_IP, IP_MULTICAST_IF, (const char*)&s4.sin_addr, sizeof(s4.sin_addr));
 		break;
 	}
